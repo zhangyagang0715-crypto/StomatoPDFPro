@@ -281,10 +281,18 @@ struct PaperResultCard: View {
                         .foregroundStyle(isSaved ? .orange : .secondary)
                 }
             }
-            if let overview = paper.chineseOverview, !overview.isEmpty {
-                Text(overview).font(.caption).foregroundStyle(.secondary).lineLimit(5)
-            } else if let abstract = paper.cleanedAbstract, !abstract.isEmpty {
+            if let abstract = paper.cleanedAbstract, !abstract.isEmpty {
                 Text(abstract).font(.caption).foregroundStyle(.secondary).lineLimit(4)
+                if let overview = paper.chineseOverview, !overview.isEmpty {
+                    Text(overview)
+                        .font(.caption).foregroundStyle(.primary)
+                        .lineLimit(5)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(AppPalette.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                } else {
+                    Text("中文概述翻译中…").font(.caption2).foregroundStyle(.secondary)
+                }
             } else {
                 Text("暂无摘要。").font(.caption).foregroundStyle(.secondary)
             }
