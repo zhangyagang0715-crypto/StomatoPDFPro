@@ -58,6 +58,7 @@ final class LiteratureService {
     }
 }
 
+@MainActor
 final class TranslationService {
     func translate(_ text: String, settings: AppSettings, instruction: String = "请将以下口腔医学学术内容准确翻译为简体中文。严格使用规范医学术语，保留缩写、数值、单位、引文编号和段落结构，不要总结。") async throws -> String {
         let key = settings.apiKey
