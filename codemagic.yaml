@@ -12,6 +12,7 @@ workflows:
           sips -s format png /tmp/icon-1024.jpg --out StomatoPDFPro/Assets.xcassets/AppIcon.appiconset/icon-1024.png
       - name: Archive unsigned
         script: |
+          set -o pipefail
           xcodebuild archive \
             -project StomatoPDFPro.xcodeproj \
             -scheme StomatoPDFPro \
@@ -20,7 +21,7 @@ workflows:
             -archivePath build/StomatoPDFPro.xcarchive \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
+            CODE_SIGN_IDENTITY="" 2>&1 | tee /tmp/build.log | grep -E "error:|warning:" || (echo "===ERRORS==="; grep -B2 -A2 "error:" /tmp/build.log | head -100; exit 1)
       - name: Package unsigned IPA
         script: |
           APP_PATH="build/StomatoPDFPro.xcarchive/Products/Applications/StomatoPDFPro.app"
