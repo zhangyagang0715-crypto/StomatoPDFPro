@@ -185,7 +185,7 @@ struct PaperResultCard: View {
                 }
                 if paper.doi != nil { Text("DOI").font(.caption2).foregroundStyle(.blue) }
                 Spacer()
-                Button("详情") { onOpen }.font(.caption.weight(.semibold))
+                Button("详情") { onOpen() }.font(.caption.weight(.semibold))
                 if let localPDF {
                     Button("阅读") { showReader = true }.font(.caption.weight(.semibold))
                         .sheet(isPresented: $showReader) { PDFReaderScreen(url: localPDF, title: paper.title) }
