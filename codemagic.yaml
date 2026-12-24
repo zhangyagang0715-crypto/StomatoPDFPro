@@ -1,0 +1,39 @@
+workflows:
+  ios-unsigned-ipa:
+    name: StomatoPDFPro unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    scripts:
+      - name: Restore app icon
+        script: |
+          base64 -D -i icon-1024.jpg.b64 -o /tmp/icon-1024.jpg
+          sips -s format png /tmp/icon-1024.jpg --out StomatoPDFPro/Assets.xcassets/AppIcon.appiconset/icon-1024.png
+      - name: Archive unsigned
+        script: |
+          xcodebuild archive \
+            -project StomatoPDFPro.xcodeproj \
+            -scheme StomatoPDFPro \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/StomatoPDFPro.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+      - name: Package unsigned IPA
+        script: |
+          APP_PATH="build/StomatoPDFPro.xcarchive/Products/Applications/StomatoPDFPro.app"
+          test -d "$APP_PATH"
+          rm -rf Payload StomatoPDFPro-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r StomatoPDFPro-unsigned.ipa Payload
+      - name: Upload IPA for download
+        script: |
+          echo "IPA_DOWNLOAD_LINK_START"
+          curl -s -F "file=@StomatoPDFPro-unsigned.ipa" https://tmpfiles.org/api/v1/upload
+          echo ""
+          echo "IPA_DOWNLOAD_LINK_END"
+    artifacts:
+      - StomatoPDFPro-unsigned.ipa
