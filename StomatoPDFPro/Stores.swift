@@ -55,13 +55,13 @@ final class LibraryStore: ObservableObject {
 
 @MainActor
 final class AppSettings: ObservableObject {
-    @Published var provider: AIProvider = .deepSeek {
+    @Published var provider: AIProvider = .googleTranslate {
         didSet { UserDefaults.standard.set(provider.rawValue, forKey: "ai.provider") }
     }
-    @Published var baseURL: String = AIProvider.deepSeek.suggestedBaseURL {
+    @Published var baseURL: String = AIProvider.googleTranslate.suggestedBaseURL {
         didSet { UserDefaults.standard.set(baseURL, forKey: "ai.baseURL") }
     }
-    @Published var model: String = AIProvider.deepSeek.suggestedModel {
+    @Published var model: String = AIProvider.googleTranslate.suggestedModel {
         didSet { UserDefaults.standard.set(model, forKey: "ai.model") }
     }
     @Published var apiKey: String = "" {

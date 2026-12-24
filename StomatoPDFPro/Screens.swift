@@ -9,6 +9,12 @@ struct SearchScreen: View {
     @State private var fromYear = "2018"
     @State private var toYear = "2026"
     @State private var onlyOA = true
+    @State private var useEuropePMC = true
+    @State private var useSemanticScholar = true
+    @State private var useOpenAlex = true
+    @State private var chinaOnly = false
+    /// 中文概述缓存：paper.id -> (中文标题, 中文概述)，避免重复翻译。
+    @State private var overviewCache: [String: (title: String, overview: String)] = [:]
     @State private var papers: [DentalPaper] = []
     @State private var selectedIDs: Set<String> = []
     @State private var isSearching = false
@@ -26,7 +32,7 @@ struct SearchScreen: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("检索结果").font(.title3.bold())
-                                Text("共 \(papers.count) 篇 · 可选择文献批量下载").font(.caption).foregroundStyle(.secondary)
+                                Text("共 \(papers.count) 篇 · 中文概述自动翻译中/已生成 · 可选择文献批量下载").font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
                             Button(isBatchDownloading ? "下载中…" : "批量下载") { Task { await batchDownload() } }
@@ -44,7 +50,7 @@ struct SearchScreen: View {
                             )
                         }
                     } else if !isSearching {
-                        ContentUnavailableView("开始检索口腔医学文献", systemImage: "doc.text.magnifyingglass", description: Text("支持中文或英文关键词。检索数据来自 Europe PMC，结果以数据库实际收录为准。"))
+                        ContentUnavailableView("开始检索口腔医学文献", systemImage: "doc.text.magnifyingglass", description: Text("支持中文或英文关键词。检索数据来自 Europe PMC、Semantic Scholar 与 OpenAlex，结果以数据库实际收录为准。"))
                             .padding(.top, 28)
                     }
                 }
@@ -58,7 +64,7 @@ struct SearchScreen: View {
                 }
             }
             .overlay {
-                if isSearching { ProgressView("正在检索 Europe PMC…").padding(20).background(.regularMaterial).clipShape(RoundedRectangle(cornerRadius: 14)) }
+                if isSearching { ProgressView("正在检索学术数据库…").padding(20).background(.regularMaterial).clipShape(RoundedRectangle(cornerRadius: 14)) }
             }
             .alert("提示", isPresented: Binding(get: { alertMessage != nil }, set: { if !$0 { alertMessage = nil } })) {
                 Button("知道了", role: .cancel) { alertMessage = nil }
@@ -90,17 +96,50 @@ struct SearchScreen: View {
                 yearInput("截止年份", value: $toYear)
             }
             Toggle("仅显示开放获取文献", isOn: $onlyOA).font(.subheadline)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("数据源").font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 14) {
+                    Toggle("Europe PMC", isOn: $useEuropePMC)
+                    Toggle("Semantic Scholar", isOn: $useSemanticScholar)
+                    Toggle("OpenAlex", isOn: $useOpenAlex)
+                }
+                .font(.caption).toggleStyle(.button)
+            }
+            Toggle("中国文献（中国机构发表，含华西口腔等）", isOn: $chinaOnly).font(.subheadline)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    presetButton("华西口腔 · 种植", chinese: "华西口腔 种植",
+                                 english: "West China Hospital of Stomatology dental implant", china: true)
+                    presetButton("中国口腔种植", chinese: "中国 口腔种植",
+                                 english: "China dental implant", china: true)
+                    presetButton("牙周再生", chinese: "牙周再生",
+                                 english: "periodontal regeneration", china: false)
+                    presetButton("即刻种植", chinese: "即刻种植",
+                                 english: "immediate implant placement", china: false)
+                }
+            }
             Button { Task { await runSearch() } } label: {
                 Label("检索学术文献", systemImage: "magnifyingglass")
                     .frame(maxWidth: .infinity).padding(.vertical, 13)
             }
             .buttonStyle(.borderedProminent)
-            Text("数据源：Europe PMC · 免费开放获取筛选").font(.caption2).foregroundStyle(.secondary)
+            Text("数据源：Europe PMC · Semantic Scholar · OpenAlex（谷歌学术无官方 API，以开放学术数据源替代）").font(.caption2).foregroundStyle(.secondary)
         }
         .padding(16)
         .background(.background)
         .clipShape(RoundedRectangle(cornerRadius: 18))
         .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color(uiColor: .separator).opacity(0.35)))
+    }
+
+    private func presetButton(_ title: String, chinese: String, english: String, china: Bool) -> some View {
+        Button(title) {
+            keyword = chinese
+            englishKeyword = english
+            chinaOnly = china
+        }
+        .font(.caption.weight(.semibold))
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(AppPalette.pale).clipShape(Capsule())
     }
 
     private func yearInput(_ title: String, value: Binding<String>) -> some View {
@@ -118,9 +157,43 @@ struct SearchScreen: View {
         defer { isSearching = false }
         do {
             let hasChinese = keyword.range(of: "[\\u4e00-\\u9fff]", options: .regularExpression) != nil
-            let term = hasChinese ? englishKeyword : keyword
-            papers = try await service.search(keyword: term, from: fromYear, to: toYear, onlyOA: onlyOA)
+            let term = hasChinese && !englishKeyword.isEmpty ? englishKeyword : keyword
+            var sources: Set<LiteratureSource> = []
+            if useEuropePMC { sources.insert(.europePMC) }
+            if useSemanticScholar { sources.insert(.semanticScholar) }
+            if useOpenAlex { sources.insert(.openAlex) }
+            guard !sources.isEmpty else { alertMessage = "请至少选择一个数据源。"; return }
+            papers = try await service.search(keyword: term, from: fromYear, to: toYear,
+                                              onlyOA: onlyOA, sources: sources, chinaOnly: chinaOnly)
+            // 列表先显示，中文标题与概述在后台逐篇翻译后回填，不阻塞检索。
+            Task { await translateOverviews() }
         } catch { alertMessage = error.localizedDescription }
+    }
+
+    /// 自动把每篇标题+摘要（截断）用谷歌翻译译成中文概述；失败回退英文，带缓存。
+    @MainActor private func translateOverviews() async {
+        let translator = GoogleTranslateService()
+        for index in papers.indices {
+            let paper = papers[index]
+            if let cached = overviewCache[paper.id] {
+                papers[index].chineseTitle = cached.title
+                papers[index].chineseOverview = cached.overview
+                continue
+            }
+            let abstract = String((paper.abstractText ?? "").prefix(800))
+            do {
+                let chineseTitle = try await translator.translateToChinese(paper.title)
+                let overview = abstract.isEmpty ? "暂无摘要。" : try await translator.translateToChinese(abstract)
+                overviewCache[paper.id] = (chineseTitle, overview)
+                if let current = papers.firstIndex(where: { $0.id == paper.id }) {
+                    papers[current].chineseTitle = chineseTitle
+                    papers[current].chineseOverview = overview
+                }
+            } catch {
+                // 翻译失败（限流/断网）时保留英文显示，不打扰用户。
+                continue
+            }
+        }
     }
 
     private func toggleSelection(_ paper: DentalPaper) {
@@ -166,8 +239,11 @@ struct PaperResultCard: View {
                         .font(.title3).foregroundStyle(isSelected ? AppPalette.teal : .secondary)
                 }
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(paper.title).font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
-                    Text("\(paper.journal) · \(paper.year)").font(.caption).foregroundStyle(.secondary)
+                    Text(paper.chineseTitle ?? paper.title).font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                    if paper.chineseTitle != nil {
+                        Text(paper.title).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                    Text("\(paper.journal) · \(paper.year)\(paper.source.map { " · " + $0 } ?? "")").font(.caption).foregroundStyle(.secondary)
                     Text(paper.authors).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
                 }
                 Spacer(minLength: 0)
@@ -176,8 +252,12 @@ struct PaperResultCard: View {
                         .foregroundStyle(isSaved ? .orange : .secondary)
                 }
             }
-            if let abstract = paper.abstractText, !abstract.isEmpty {
+            if let overview = paper.chineseOverview, !overview.isEmpty {
+                Text(overview).font(.caption).foregroundStyle(.secondary).lineLimit(5)
+            } else if let abstract = paper.abstractText, !abstract.isEmpty {
                 Text(abstract).font(.caption).foregroundStyle(.secondary).lineLimit(4)
+            } else {
+                Text("暂无摘要。").font(.caption).foregroundStyle(.secondary)
             }
             HStack(spacing: 8) {
                 if paper.isOpenAccess == true {
@@ -318,8 +398,11 @@ struct GlossaryScreen: View {
     @State private var english = ""
     @State private var chinese = ""
     @State private var showAdd = false
+    @State private var showBuiltIn = true
+    /// true = 英→中，false = 中→英。
+    @State private var englishFirst = true
 
-    var filtered: [GlossaryTerm] {
+    var filteredCustom: [GlossaryTerm] {
         search.isEmpty ? store.terms : store.terms.filter {
             $0.english.localizedCaseInsensitiveContains(search) || $0.chinese.localizedCaseInsensitiveContains(search)
         }
@@ -329,18 +412,57 @@ struct GlossaryScreen: View {
         NavigationStack {
             List {
                 Section {
-                    TextField("搜索中英文口腔术语", text: $search)
-                }
-                Section("规范术语") {
-                    ForEach(filtered) { term in
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(term.english).font(.subheadline.monospaced())
-                            Text(term.chinese).font(.subheadline).foregroundStyle(.secondary)
-                        }.padding(.vertical, 3)
+                    TextField("搜索中英文口腔术语或缩写（如 GBR）", text: $search)
+                    Picker("词典", selection: $showBuiltIn) {
+                        Text("内置词典（\(DentalDictionary.entries.count) 条）").tag(true)
+                        Text("我的术语").tag(false)
                     }
-                    .onDelete { offsets in
-                        let ids = offsets.map { filtered[$0].id }
-                        store.terms.removeAll { ids.contains($0.id) }
+                    .pickerStyle(.segmented)
+                    Picker("方向", selection: $englishFirst) {
+                        Text("英 → 中").tag(true)
+                        Text("中 → 英").tag(false)
+                    }
+                    .pickerStyle(.segmented)
+                }
+                if showBuiltIn {
+                    ForEach(DentalDictionary.categories, id: \.self) { category in
+                        let terms = DentalDictionary.search(search).filter { $0.category == category }
+                        if !terms.isEmpty {
+                            Section(category) {
+                                ForEach(terms) { term in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(englishFirst ? term.english : term.chinese)
+                                            .font(.subheadline.weight(.semibold))
+                                        HStack(spacing: 6) {
+                                            Text(englishFirst ? term.chinese : term.english)
+                                                .font(.subheadline).foregroundStyle(.secondary)
+                                            if !term.abbreviation.isEmpty {
+                                                Text(term.abbreviation).font(.caption2.weight(.bold))
+                                                    .padding(.horizontal, 5).padding(.vertical, 2)
+                                                    .background(AppPalette.pale).clipShape(Capsule())
+                                            }
+                                        }
+                                    }.padding(.vertical, 3)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Section("我的术语") {
+                        if filteredCustom.isEmpty {
+                            Text("暂无自定义术语，点右上角 + 添加。").font(.caption).foregroundStyle(.secondary)
+                        }
+                        ForEach(filteredCustom) { term in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(englishFirst ? term.english : term.chinese).font(.subheadline.weight(.semibold))
+                                Text(englishFirst ? term.chinese : term.english)
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }.padding(.vertical, 3)
+                        }
+                        .onDelete { offsets in
+                            let ids = offsets.map { filteredCustom[$0].id }
+                            store.terms.removeAll { ids.contains($0.id) }
+                        }
                     }
                 }
             }
@@ -378,16 +500,25 @@ struct SettingsScreen: View {
                     Picker("服务商", selection: Binding(get: { settings.provider }, set: { settings.select($0) })) {
                         ForEach(AIProvider.allCases) { provider in Text(provider.rawValue).tag(provider) }
                     }
-                    TextField("模型名称", text: $settings.model).textInputAutocapitalization(.never)
-                    TextField("API Base URL", text: $settings.baseURL).keyboardType(.URL).textInputAutocapitalization(.never)
-                    HStack {
-                        Group {
-                            if showKey { TextField("API Key", text: $settings.apiKey) }
-                            else { SecureField("API Key", text: $settings.apiKey) }
+                    if settings.provider == .googleTranslate {
+                        Label("谷歌翻译免 API Key，开箱即用；长文本自动分块翻译。", systemImage: "checkmark.circle.fill")
+                            .font(.caption).foregroundStyle(.green)
+                        Text("谷歌通道为免费非官方端点，可能偶发限流；需要更稳定的专业译文时可切换到下方 AI 服务商并填写 Key。")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    } else {
+                        TextField("模型名称", text: $settings.model).textInputAutocapitalization(.never)
+                        TextField("API Base URL", text: $settings.baseURL).keyboardType(.URL).textInputAutocapitalization(.never)
+                        if settings.provider.requiresAPIKey {
+                            HStack {
+                                Group {
+                                    if showKey { TextField("API Key", text: $settings.apiKey) }
+                                    else { SecureField("API Key", text: $settings.apiKey) }
+                                }
+                                Button(showKey ? "隐藏" : "显示") { showKey.toggle() }.font(.caption)
+                            }
+                            Text("API Key 保存在本机 iOS Keychain，不会写入工程源码。").font(.caption2).foregroundStyle(.secondary)
                         }
-                        Button(showKey ? "隐藏" : "显示") { showKey.toggle() }.font(.caption)
                     }
-                    Text("API Key 保存在本机 iOS Keychain，不会写入工程源码。").font(.caption2).foregroundStyle(.secondary)
                     Button(isTesting ? "测试中…" : "测试翻译连接") { Task { await testConnection() } }
                         .disabled(isTesting)
                 }
@@ -397,11 +528,11 @@ struct SettingsScreen: View {
                     Label("原版排版回填、表格和图片区域识别属于后续增强模块", systemImage: "doc.richtext")
                 }
                 Section("数据与隐私") {
-                    Text("检索使用 Europe PMC 公共 API。AI 翻译时，所选文本会发送至你配置的 AI 服务商。请勿上传含有患者身份信息的资料。")
+                    Text("检索使用 Europe PMC、Semantic Scholar、OpenAlex 公共 API。翻译时所选文本会发送至谷歌翻译或你配置的 AI 服务商。请勿上传含有患者身份信息的资料。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("关于") {
-                    HStack { Text("版本"); Spacer(); Text("1.0.0 · iPhone").foregroundStyle(.secondary) }
+                    HStack { Text("版本"); Spacer(); Text("1.1.0 · iPhone").foregroundStyle(.secondary) }
                     HStack { Text("最低系统"); Spacer(); Text("iOS 17.0").foregroundStyle(.secondary) }
                 }
             }
@@ -505,6 +636,7 @@ enum DentalTermMapper {
         "角化黏膜": "keratinized mucosa"
     ]
     static func map(_ chinese: String) -> String {
-        mapTable[chinese.trimmingCharacters(in: .whitespacesAndNewlines)] ?? chinese
+        let key = chinese.trimmingCharacters(in: .whitespacesAndNewlines)
+        return mapTable[key] ?? DentalDictionary.english(forChinese: key) ?? chinese
     }
 }
