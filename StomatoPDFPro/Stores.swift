@@ -34,10 +34,16 @@ final class LibraryStore: ObservableObject {
 
     func localURL(for paper: DentalPaper) -> URL? {
         if let url = localPDFs[paper.id], FileManager.default.fileExists(atPath: url.path) { return url }
-        let name = (paper.pmid ?? paper.pmcid ?? "").replacingOccurrences(of: "/", with: "_")
-        guard !name.isEmpty else { return nil }
-        let candidate = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("\(name).pdf")
-        return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
+        // 下载文件名取 pmid/pmcid/doi 之一（见 LiteratureService.downloadPDF），逐一尝试。
+        let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        for identifier in [paper.pmid, paper.pmcid, paper.doi] {
+            guard let identifier, !identifier.isEmpty else { continue }
+            let name = identifier.replacingOccurrences(of: "/", with: "_")
+            let candidate = folder.appendingPathComponent("\(name).pdf")
+            if FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+            if let url = localPDFs[name], FileManager.default.fileExists(atPath: url.path) { return url }
+        }
+        return nil
     }
 
     func refreshLocalPDFs() {

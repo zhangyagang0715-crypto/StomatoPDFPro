@@ -4,39 +4,174 @@ import UIKit
 
 enum ServiceError: LocalizedError {
     case invalidURL, badResponse, http(Int), noResults, noPDF, missingAPIKey, invalidAIResponse
+    /// 免费翻译通道被限流（HTTP 429），与一般网络问题区分提示。
+    case translationRateLimited
+    /// 网络层失败（断网/超时等），与限流区分提示。
+    case network(String)
+    /// 已尝试全部开放获取源仍下载不到 PDF（多为出版社限制直接下载）。
+    case pdfDownloadFailed
     var errorDescription: String? {
         switch self {
         case .invalidURL: return "服务地址无效。"
         case .badResponse: return "服务器返回内容无法识别。"
-        case .http(let code): return "网络请求失败（HTTP \(code)）。"
+        case .http(let code):
+            return code == 429
+                ? "服务请求过于频繁（HTTP 429），请稍后再试。"
+                : "网络请求失败（HTTP \(code)）。"
         case .noResults: return "没有找到符合条件的文献。"
         case .noPDF: return "该文献暂未找到可用的开放获取 PDF 链接。"
         case .missingAPIKey: return "请先在设置中填写 AI API Key。"
         case .invalidAIResponse: return "AI 返回内容为空或格式不正确。"
+        case .translationRateLimited:
+            return "免费翻译服务请求过于频繁，已自动重试仍被限流，请稍等一会儿再试，或在设置中切换 AI 翻译引擎。"
+        case .network(let detail):
+            return "网络连接失败（\(detail)），请检查网络后重试。"
+        case .pdfDownloadFailed:
+            return "出版社限制直接下载，已尝试 Europe PMC / Unpaywall 等开放获取源仍失败。可在浏览器打开原文查看。"
         }
     }
 }
 
-// MARK: - 谷歌翻译（免 Key）
+// MARK: - 免费翻译（谷歌翻译 + MyMemory 兜底）
+
+/// 免费翻译请求节流器：全局串行队列 + 请求间隔，避免检索后逐篇自动翻译触发 429。
+/// 所有谷歌/MyMemory 的单次 HTTP 请求都经此排队，并发为 1、间隔约 800ms。
+actor TranslationThrottle {
+    static let shared = TranslationThrottle()
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var lastFinishedAt: Date?
+    private let minInterval: TimeInterval = 0.8
+
+    func run<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
+        await acquire()
+        do {
+            let value = try await operation()
+            release()
+            return value
+        } catch {
+            release()
+            throw error
+        }
+    }
+
+    private func acquire() async {
+        if busy {
+            await withCheckedContinuation { waiters.append($0) }
+        } else {
+            busy = true
+        }
+        if let lastFinishedAt {
+            let wait = minInterval - Date().timeIntervalSince(lastFinishedAt)
+            if wait > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            }
+        }
+    }
+
+    private func release() {
+        lastFinishedAt = Date()
+        if waiters.isEmpty {
+            busy = false
+        } else {
+            // 槽位直接转交给队首等待者，busy 保持 true。
+            waiters.removeFirst().resume()
+        }
+    }
+}
+
+/// 免费翻译入口：先谷歌翻译，失败（限流/网络/格式）自动切 MyMemory；
+/// 两者都失败时按原因抛出限流或网络错误，便于 UI 区分提示。
+struct FreeTranslationService {
+    func translateToChinese(_ text: String) async throws -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if GoogleTranslateService.isMostlyChinese(trimmed) { return trimmed }
+        do {
+            return try await GoogleTranslateService().translateToChinese(trimmed)
+        } catch {
+            let googleError = error
+            do {
+                return try await MyMemoryTranslateService().translateToChinese(trimmed)
+            } catch {
+                throw Self.preferredError(google: googleError, fallback: error)
+            }
+        }
+    }
+
+    private static func preferredError(google: Error, fallback: Error) -> Error {
+        let errors = [google, fallback]
+        if errors.contains(where: { ($0 as? ServiceError) == .translationRateLimited }) {
+            return ServiceError.translationRateLimited
+        }
+        if let network = errors.compactMap({ $0 as? ServiceError }).first(where: {
+            if case .network = $0 { return true }
+            return false
+        }) {
+            return network
+        }
+        return fallback
+    }
+}
+
+extension ServiceError: Equatable {
+    static func == (lhs: ServiceError, rhs: ServiceError) -> Bool {
+        switch (lhs, rhs) {
+        case (.invalidURL, .invalidURL), (.badResponse, .badResponse),
+             (.noResults, .noResults), (.noPDF, .noPDF),
+             (.missingAPIKey, .missingAPIKey), (.invalidAIResponse, .invalidAIResponse),
+             (.translationRateLimited, .translationRateLimited),
+             (.pdfDownloadFailed, .pdfDownloadFailed):
+            return true
+        case (.http(let a), .http(let b)):
+            return a == b
+        case (.network(let a), .network(let b)):
+            return a == b
+        default:
+            return false
+        }
+    }
+}
 
 /// 免 Key 的 Google Translate 通道。
 /// 使用 translate.googleapis.com 的 gtx 非官方端点：无配额保证、可能被限流，
-/// 因此做了分块（约 1500 字符）、超时与错误处理；失败时上层回退原文。
+/// 因此经全局节流串行请求、分块（约 1200 字符）、429 指数退避重试最多 2 次。
 struct GoogleTranslateService {
-    /// 翻译为简体中文。长文本按段落/句号切成约 1500 字符的块逐块请求后拼接。
+    /// 翻译为简体中文。长文本按段落/句号切成约 1200 字符的块逐块请求后拼接。
     func translateToChinese(_ text: String) async throws -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         // 已是中文为主的文本直接返回，避免无谓请求与误译术语。
         if Self.isMostlyChinese(trimmed) { return trimmed }
         var parts: [String] = []
-        for chunk in Self.chunks(of: trimmed, maxLength: 1500) {
-            parts.append(try await translateChunk(chunk))
+        for chunk in Self.chunks(of: trimmed, maxLength: 1200) {
+            parts.append(try await translateChunkWithRetry(chunk))
         }
         return parts.joined(separator: "\n")
     }
 
-    private func translateChunk(_ chunk: String) async throws -> String {
+    /// 429 时指数退避（约 1.5s、3s）重试最多 2 次；退避期间占用节流槽位，
+    /// 相当于全局暂停，避免队列里后续请求继续撞限流。
+    private func translateChunkWithRetry(_ chunk: String) async throws -> String {
+        // 整个重试过程占住节流槽位，退避期间队列暂停，避免后续请求继续撞限流。
+        try await TranslationThrottle.shared.run {
+            var lastError: Error = ServiceError.badResponse
+            for attempt in 0...2 {
+                do {
+                    return try await Self.requestChunk(chunk)
+                } catch let error as ServiceError where error == .translationRateLimited {
+                    lastError = error
+                    if attempt < 2 {
+                        let backoff = attempt == 0 ? 1.5 : 3.0
+                        try? await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))
+                    }
+                }
+            }
+            throw lastError
+        }
+    }
+
+    private static func requestChunk(_ chunk: String) async throws -> String {
         var components = URLComponents(string: "https://translate.googleapis.com/translate_a/single")
         components?.queryItems = [
             URLQueryItem(name: "client", value: "gtx"),
@@ -48,9 +183,17 @@ struct GoogleTranslateService {
         guard let url = components?.url else { throw ServiceError.invalidURL }
         var request = URLRequest(url: url)
         request.timeoutInterval = 20
-        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: request)
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                         forHTTPHeaderField: "User-Agent")
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch let error as URLError {
+            throw ServiceError.network(error.localizedDescription)
+        }
         guard let http = response as? HTTPURLResponse else { throw ServiceError.badResponse }
+        if http.statusCode == 429 { throw ServiceError.translationRateLimited }
         guard (200..<300).contains(http.statusCode) else { throw ServiceError.http(http.statusCode) }
         // 返回形如 [[["译文片段","原文片段",...],...],...]，拼接第一层每个片段的第 0 项。
         guard let root = try JSONSerialization.jsonObject(with: data) as? [Any],
@@ -103,6 +246,62 @@ struct GoogleTranslateService {
         }
         if !current.isEmpty { result.append(current) }
         return result.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+}
+
+/// MyMemory 免费翻译兜底：无 Key 有日配额，q 长度上限约 500 字符，故按约 400 字符分块。
+/// 同样经全局节流串行请求；429/配额耗尽统一按限流错误抛出。
+struct MyMemoryTranslateService {
+    func translateToChinese(_ text: String) async throws -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if GoogleTranslateService.isMostlyChinese(trimmed) { return trimmed }
+        var parts: [String] = []
+        for chunk in GoogleTranslateService.chunks(of: trimmed, maxLength: 400) {
+            parts.append(try await TranslationThrottle.shared.run {
+                try await Self.requestChunk(chunk)
+            })
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    private static func requestChunk(_ chunk: String) async throws -> String {
+        var components = URLComponents(string: "https://api.mymemory.translated.net/get")
+        components?.queryItems = [
+            URLQueryItem(name: "q", value: chunk),
+            URLQueryItem(name: "langpair", value: "en|zh-CN")
+        ]
+        guard let url = components?.url else { throw ServiceError.invalidURL }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue("StomatoPDFPro/1.2 (iOS)", forHTTPHeaderField: "User-Agent")
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch let error as URLError {
+            throw ServiceError.network(error.localizedDescription)
+        }
+        guard let http = response as? HTTPURLResponse else { throw ServiceError.badResponse }
+        if http.statusCode == 429 { throw ServiceError.translationRateLimited }
+        guard (200..<300).contains(http.statusCode) else { throw ServiceError.http(http.statusCode) }
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let responseData = root["responseData"] as? [String: Any],
+              let translated = responseData["translatedText"] as? String,
+              !translated.isEmpty else { throw ServiceError.invalidAIResponse }
+        // 配额耗尽/超长时 MyMemory 会把警告写进 translatedText，需识别为限流而非译文。
+        let upper = translated.uppercased()
+        if upper.contains("MYMEMORY WARNING") || upper.contains("QUERY LENGTH LIMIT")
+            || upper.contains("USED ALL AVAILABLE FREE TRANSLATIONS") {
+            throw ServiceError.translationRateLimited
+        }
+        // responseStatus 可能是数字或字符串，非 200 视为失败。
+        if let status = root["responseStatus"] {
+            let code = (status as? Int) ?? Int("\(status)") ?? 200
+            if code == 429 { throw ServiceError.translationRateLimited }
+            if code != 200 { throw ServiceError.http(code) }
+        }
+        return translated
     }
 }
 
@@ -178,22 +377,23 @@ final class LiteratureService: @unchecked Sendable { // 无状态，并行检索
     }
 
     private static func richer(_ a: DentalPaper, _ b: DentalPaper) -> DentalPaper {
-        var base = a
-        if base.pdfURL == nil { base = replacing(base, pdfURL: b.pdfURL) }
-        if (base.abstractText ?? "").isEmpty, !(b.abstractText ?? "").isEmpty {
-            base = replacing(base, abstractText: b.abstractText)
-        }
-        if base.doi == nil { base = replacing(base, doi: b.doi) }
-        return base
-    }
-
-    private static func replacing(_ p: DentalPaper, pdfURL: URL?? = nil,
-                                  abstractText: String?? = nil, doi: String?? = nil) -> DentalPaper {
-        DentalPaper(title: p.title, authorString: p.authorString, journalTitle: p.journalTitle,
-                    pubYear: p.pubYear, doi: doi ?? p.doi, pmcid: p.pmcid, pmid: p.pmid,
-                    abstractText: abstractText ?? p.abstractText, isOpenAccess: p.isOpenAccess,
-                    pdfURL: pdfURL ?? p.pdfURL, source: p.source,
-                    chineseTitle: p.chineseTitle, chineseOverview: p.chineseOverview)
+        // 合并两条记录的字段：任一缺失就用另一条补齐。
+        // 尤其 PMCID/PMID 不能丢——下载兜底要靠 PMCID 走 Europe PMC 全文。
+        DentalPaper(
+            title: a.title,
+            authorString: (a.authorString ?? "").isEmpty ? b.authorString : a.authorString,
+            journalTitle: (a.journalTitle ?? "").isEmpty ? b.journalTitle : a.journalTitle,
+            pubYear: a.pubYear ?? b.pubYear,
+            doi: a.doi ?? b.doi,
+            pmcid: a.pmcid ?? b.pmcid,
+            pmid: a.pmid ?? b.pmid,
+            abstractText: (a.abstractText ?? "").isEmpty ? b.abstractText : a.abstractText,
+            isOpenAccess: (a.isOpenAccess == true || b.isOpenAccess == true) ? true : a.isOpenAccess,
+            pdfURL: a.pdfURL ?? b.pdfURL,
+            source: a.source ?? b.source,
+            chineseTitle: a.chineseTitle ?? b.chineseTitle,
+            chineseOverview: a.chineseOverview ?? b.chineseOverview
+        )
     }
 
     // MARK: Europe PMC
@@ -263,28 +463,92 @@ final class LiteratureService: @unchecked Sendable { // 无状态，并行检索
         guard let url else { throw ServiceError.invalidURL }
         var request = URLRequest(url: url)
         request.timeoutInterval = 30
-        request.setValue("StomatoPDFPro/1.1 (iOS)", forHTTPHeaderField: "User-Agent")
+        request.setValue("StomatoPDFPro/1.2 (iOS)", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw ServiceError.badResponse }
         guard (200..<300).contains(http.statusCode) else { throw ServiceError.http(http.statusCode) }
         return data
     }
 
+    /// 多级兜底下载 PDF：
+    /// 1) 有 PMCID 时优先 Europe PMC 全文 PDF（开放获取源最可靠）；
+    /// 2) 检索结果给出的 PDF 直链（带浏览器 UA/Accept，减少出版社拦截）；
+    /// 3) 有 DOI 时查 Unpaywall 的开放获取 PDF 链接再下载。
+    /// 每级都校验 %PDF 头，拿到 HTML 拦截页视为失败并继续下一级。
     func downloadPDF(for paper: DentalPaper) async throws -> URL {
-        guard let remoteURL = paper.pdfURL else { throw ServiceError.noPDF }
-        var request = URLRequest(url: remoteURL)
+        var candidates: [URL] = []
+        if let pmcid = paper.pmcid?.trimmingCharacters(in: .whitespaces), !pmcid.isEmpty {
+            let normalized = pmcid.uppercased().hasPrefix("PMC") ? pmcid : "PMC" + pmcid
+            if let url = URL(string: "https://www.ebi.ac.uk/europepmc/webservices/rest/\(normalized)/fullTextPDF") {
+                candidates.append(url)
+            }
+        }
+        if let pdfURL = paper.pdfURL { candidates.append(pdfURL) }
+        if let doi = paper.doi?.trimmingCharacters(in: .whitespaces), !doi.isEmpty {
+            candidates.append(contentsOf: await unpaywallPDFURLs(doi: doi))
+        }
+        // 去重并保持优先级顺序。
+        var seen = Set<String>()
+        candidates = candidates.filter { seen.insert($0.absoluteString).inserted }
+        guard !candidates.isEmpty else { throw ServiceError.noPDF }
+
+        for candidate in candidates {
+            if let data = try? await fetchPDFData(from: candidate) {
+                let safeName = (paper.pmid ?? paper.pmcid ?? paper.doi ?? UUID().uuidString)
+                    .replacingOccurrences(of: "/", with: "_")
+                let destination = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                    .appendingPathComponent("\(safeName).pdf")
+                try data.write(to: destination, options: .atomic)
+                return destination
+            }
+        }
+        throw ServiceError.pdfDownloadFailed
+    }
+
+    /// 下载并校验确为 PDF（%PDF 头允许出现在文件前 1KB 内，兼容个别源的前导字节）。
+    private func fetchPDFData(from url: URL) async throws -> Data {
+        var request = URLRequest(url: url)
         request.timeoutInterval = 60
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+                         forHTTPHeaderField: "User-Agent")
+        request.setValue("application/pdf,application/octet-stream,*/*", forHTTPHeaderField: "Accept")
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw ServiceError.badResponse
         }
-        guard data.starts(with: Data("%PDF".utf8)) else { throw ServiceError.noPDF }
-        let safeName = (paper.pmid ?? paper.pmcid ?? paper.doi ?? UUID().uuidString)
-            .replacingOccurrences(of: "/", with: "_")
-        let destination = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("\(safeName).pdf")
-        try data.write(to: destination, options: .atomic)
-        return destination
+        guard data.prefix(1024).range(of: Data("%PDF".utf8)) != nil else {
+            // 多为出版社 HTML 落地页/拦截页，不是 PDF 本体。
+            throw ServiceError.pdfDownloadFailed
+        }
+        return data
+    }
+
+    /// Unpaywall 查询 DOI 的开放获取位置，返回可直下 PDF 的链接（best 优先）。
+    /// email 为 Unpaywall 要求的联系邮箱占位符，如需长期使用请换成自己的邮箱。
+    private func unpaywallPDFURLs(doi: String) async -> [URL] {
+        let cleanDOI = doi.replacingOccurrences(of: "https://doi.org/", with: "")
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "api.unpaywall.org"
+        components.path = "/v2/\(cleanDOI)"
+        components.queryItems = [URLQueryItem(name: "email", value: "app@example.com")]
+        guard let url = components.url,
+              let data = try? await get(url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return [] }
+        var urls: [URL] = []
+        if let best = root["best_oa_location"] as? [String: Any],
+           let pdf = best["url_for_pdf"] as? String, let parsed = URL(string: pdf) {
+            urls.append(parsed)
+        }
+        if let locations = root["oa_locations"] as? [[String: Any]] {
+            for location in locations {
+                if let pdf = location["url_for_pdf"] as? String, let parsed = URL(string: pdf) {
+                    urls.append(parsed)
+                }
+            }
+        }
+        return urls
     }
 }
 
@@ -404,9 +668,9 @@ struct OpenAlexResponse: Decodable {
 @MainActor
 final class TranslationService {
     func translate(_ text: String, settings: AppSettings, instruction: String = "请将以下口腔医学学术内容准确翻译为简体中文。严格使用规范医学术语，保留缩写、数值、单位、引文编号和段落结构，不要总结。") async throws -> String {
-        // 谷歌翻译通道：免 Key；无法注入术语指令，直接翻译（术语统一靠内置词典页对照）。
+        // 谷歌翻译通道：免 Key，限流/失败自动切 MyMemory 兜底；无法注入术语指令（术语统一靠内置词典页对照）。
         if settings.provider == .googleTranslate {
-            return try await GoogleTranslateService().translateToChinese(text)
+            return try await FreeTranslationService().translateToChinese(text)
         }
         let key = settings.apiKey
         if settings.provider.requiresAPIKey && key.isEmpty { throw ServiceError.missingAPIKey }

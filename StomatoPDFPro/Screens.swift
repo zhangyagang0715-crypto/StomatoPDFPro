@@ -15,6 +15,8 @@ struct SearchScreen: View {
     @State private var chinaOnly = false
     /// 中文概述缓存：paper.id -> (中文标题, 中文概述)，避免重复翻译。
     @State private var overviewCache: [String: (title: String, overview: String)] = [:]
+    /// 检索代际：新检索开始后，旧的概述翻译任务自动停止，避免无谓请求触发限流。
+    @State private var searchGeneration = 0
     @State private var papers: [DentalPaper] = []
     @State private var selectedIDs: Set<String> = []
     @State private var isSearching = false
@@ -166,33 +168,58 @@ struct SearchScreen: View {
             papers = try await service.search(keyword: term, from: fromYear, to: toYear,
                                               onlyOA: onlyOA, sources: sources, chinaOnly: chinaOnly)
             // 列表先显示，中文标题与概述在后台逐篇翻译后回填，不阻塞检索。
-            Task { await translateOverviews() }
+            searchGeneration += 1
+            let generation = searchGeneration
+            Task { await translateOverviews(generation: generation) }
         } catch { alertMessage = error.localizedDescription }
     }
 
-    /// 自动把每篇标题+摘要（截断）用谷歌翻译译成中文概述；失败回退英文，带缓存。
-    @MainActor private func translateOverviews() async {
-        let translator = GoogleTranslateService()
-        for index in papers.indices {
-            let paper = papers[index]
+    /// 自动把每篇标题+摘要（清理 HTML 后截断约 500 字符）合并成一次请求译成中文概述。
+    /// 请求经全局节流串行排队（间隔约 800ms），谷歌限流时自动退避并切 MyMemory；
+    /// 失败回退英文显示，带缓存；新检索开始后旧任务自动停止。
+    @MainActor private func translateOverviews(generation: Int) async {
+        let translator = FreeTranslationService()
+        for paper in papers {
+            guard generation == searchGeneration, !Task.isCancelled else { return }
             if let cached = overviewCache[paper.id] {
-                papers[index].chineseTitle = cached.title
-                papers[index].chineseOverview = cached.overview
+                applyOverview(cached, to: paper.id)
                 continue
             }
-            let abstract = String((paper.abstractText ?? "").prefix(800))
+            let abstract = String((paper.cleanedAbstract ?? "").prefix(500))
             do {
-                let chineseTitle = try await translator.translateToChinese(paper.title)
-                let overview = abstract.isEmpty ? "暂无摘要。" : try await translator.translateToChinese(abstract)
-                overviewCache[paper.id] = (chineseTitle, overview)
-                if let current = papers.firstIndex(where: { $0.id == paper.id }) {
-                    papers[current].chineseTitle = chineseTitle
-                    papers[current].chineseOverview = overview
+                let chineseTitle: String
+                let overview: String
+                if abstract.isEmpty {
+                    chineseTitle = try await translator.translateToChinese(paper.title)
+                    overview = "暂无摘要。"
+                } else {
+                    // 标题与摘要合并一次请求（分隔标记拆分），请求数减半，降低限流概率。
+                    let combined = try await translator.translateToChinese(
+                        paper.title + "\n@@@\n" + abstract)
+                    let parts = combined.components(separatedBy: "@@@")
+                    if parts.count >= 2 {
+                        chineseTitle = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                        overview = parts.dropFirst().joined(separator: " ")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else {
+                        chineseTitle = combined.trimmingCharacters(in: .whitespacesAndNewlines)
+                        overview = abstract
+                    }
                 }
+                let entry = (title: chineseTitle, overview: overview)
+                overviewCache[paper.id] = entry
+                applyOverview(entry, to: paper.id)
             } catch {
                 // 翻译失败（限流/断网）时保留英文显示，不打扰用户。
                 continue
             }
+        }
+    }
+
+    @MainActor private func applyOverview(_ entry: (title: String, overview: String), to id: String) {
+        if let current = papers.firstIndex(where: { $0.id == id }) {
+            papers[current].chineseTitle = entry.title
+            papers[current].chineseOverview = entry.overview
         }
     }
 
@@ -214,7 +241,7 @@ struct SearchScreen: View {
                 successes += 1
             } catch { }
         }
-        alertMessage = "批量下载完成：成功 \(successes) 篇，共选择 \(chosen.count) 篇。部分文献可能没有可用 PDF。"
+        alertMessage = "批量下载完成：成功 \(successes) 篇，共选择 \(chosen.count) 篇。失败的多为出版社限制直接下载，可在单篇详情里用浏览器打开原文。"
     }
 }
 
@@ -230,6 +257,8 @@ struct PaperResultCard: View {
     @State private var isDownloading = false
     @State private var showReader = false
     @State private var errorText: String?
+    @State private var downloadFailed = false
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -254,7 +283,7 @@ struct PaperResultCard: View {
             }
             if let overview = paper.chineseOverview, !overview.isEmpty {
                 Text(overview).font(.caption).foregroundStyle(.secondary).lineLimit(5)
-            } else if let abstract = paper.abstractText, !abstract.isEmpty {
+            } else if let abstract = paper.cleanedAbstract, !abstract.isEmpty {
                 Text(abstract).font(.caption).foregroundStyle(.secondary).lineLimit(4)
             } else {
                 Text("暂无摘要。").font(.caption).foregroundStyle(.secondary)
@@ -271,7 +300,7 @@ struct PaperResultCard: View {
                         .sheet(isPresented: $showReader) { PDFReaderScreen(url: localPDF, title: paper.title) }
                 } else {
                     Button(isDownloading ? "下载中" : "下载 PDF") { Task { await download() } }
-                        .font(.caption.weight(.semibold)).disabled(isDownloading || !paper.hasPDF)
+                        .font(.caption.weight(.semibold)).disabled(isDownloading || !paper.canDownloadPDF)
                 }
             }
         }
@@ -280,6 +309,9 @@ struct PaperResultCard: View {
         .clipShape(RoundedRectangle(cornerRadius: 15))
         .overlay(RoundedRectangle(cornerRadius: 15).stroke(Color(uiColor: .separator).opacity(0.35)))
         .alert("下载提示", isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) {
+            if downloadFailed, let original = paper.originalURL {
+                Button("在浏览器打开原文") { openURL(original); errorText = nil }
+            }
             Button("确定", role: .cancel) { errorText = nil }
         } message: { Text(errorText ?? "") }
     }
@@ -290,73 +322,193 @@ struct PaperResultCard: View {
         do {
             let url = try await LiteratureService().downloadPDF(for: paper)
             library.addDownloaded(url, for: paper)
+            downloadFailed = false
             errorText = "PDF 已保存到文献库。"
-        } catch { errorText = error.localizedDescription }
+        } catch {
+            downloadFailed = true
+            errorText = error.localizedDescription
+        }
     }
+}
+
+/// 中英文对照的一个翻译块（同一小标题下的一组句子）。
+struct BilingualChunk: Identifiable {
+    let id = UUID()
+    let sectionTitle: String?
+    let english: String
+    var chinese: String?
 }
 
 struct PaperDetailScreen: View {
     let paper: DentalPaper
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var settings: AppSettings
-    @State private var translatedAbstract: String?
+    @Environment(\.openURL) private var openURL
+    @State private var chunks: [BilingualChunk] = []
     @State private var isTranslating = false
+    @State private var translatedCount = 0
+    @State private var translationError: String?
     @State private var message: String?
+    @State private var downloadFailed = false
+    @State private var isDownloading = false
     @State private var showReader = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text(paper.title).font(.title3.bold())
-                    Text("\(paper.journal) · \(paper.year)").font(.subheadline).foregroundStyle(.secondary)
+                    if let chineseTitle = paper.chineseTitle, !chineseTitle.isEmpty {
+                        Text(chineseTitle).font(.title3.bold())
+                        Text(paper.title).font(.subheadline).foregroundStyle(.secondary)
+                    } else {
+                        Text(paper.title).font(.title3.bold())
+                    }
+                    Text("\(paper.journal) · \(paper.year)\(paper.source.map { " · " + $0 } ?? "")")
+                        .font(.subheadline).foregroundStyle(.secondary)
                     Text(paper.authors).font(.caption).foregroundStyle(.secondary)
                     if let doi = paper.doi { Text("DOI: \(doi)").font(.caption).foregroundStyle(.blue) }
                     Divider()
-                    Text("英文摘要").font(.headline)
-                    Text(paper.abstractText ?? "数据库未提供摘要。").font(.body)
-                    Divider()
-                    HStack {
-                        Text("中文摘要").font(.headline)
-                        Spacer()
-                        Button(isTranslating ? "翻译中…" : "翻译摘要") { Task { await translateAbstract() } }
-                            .font(.caption.weight(.semibold)).disabled(isTranslating || (paper.abstractText ?? "").isEmpty)
-                    }
-                    Text(translatedAbstract ?? "点击“翻译摘要”调用设置中的 AI 引擎。")
-                        .font(.body).foregroundStyle(translatedAbstract == nil ? .secondary : .primary)
-                    if let local = library.localURL(for: paper) {
-                        Button { showReader = true } label: {
-                            Label("打开 PDF 阅读器", systemImage: "doc.text.magnifyingglass").frame(maxWidth: .infinity).padding()
-                        }.buttonStyle(.borderedProminent)
-                            .sheet(isPresented: $showReader) { PDFReaderScreen(url: local, title: paper.title) }
-                    } else if paper.hasPDF {
-                        Button {
-                            Task {
-                                do {
-                                    let url = try await LiteratureService().downloadPDF(for: paper)
-                                    library.addDownloaded(url, for: paper)
-                                    message = "PDF 下载成功。"
-                                } catch { message = error.localizedDescription }
-                            }
-                        } label: {
-                            Label("下载开放获取 PDF", systemImage: "arrow.down.circle").frame(maxWidth: .infinity).padding()
-                        }.buttonStyle(.borderedProminent)
-                    }
+                    bilingualSection
+                    downloadSection
                 }.padding()
             }
             .navigationTitle("文献详情")
             .navigationBarTitleDisplayMode(.inline)
+            .task { await generateBilingual() }
             .alert("提示", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
+                if downloadFailed, let original = paper.originalURL {
+                    Button("在浏览器打开原文") { openURL(original); message = nil }
+                }
                 Button("确定", role: .cancel) { message = nil }
             } message: { Text(message ?? "") }
         }
     }
 
-    @MainActor private func translateAbstract() async {
+    /// 中英文对照摘要：打开详情即自动生成，逐段对照展示，带进度与重试。
+    @ViewBuilder
+    private var bilingualSection: some View {
+        HStack {
+            Text("中英文对照摘要").font(.headline)
+            Spacer()
+            if isTranslating {
+                ProgressView().controlSize(.small)
+                Text("翻译中 \(translatedCount)/\(chunks.count)")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if !chunks.isEmpty {
+                Button("重新翻译") { Task { await generateBilingual() } }
+                    .font(.caption.weight(.semibold))
+            }
+        }
+        if let translationError {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(translationError).font(.caption).foregroundStyle(.secondary)
+                    Button("重试翻译") { Task { await generateBilingual() } }
+                        .font(.caption.weight(.semibold))
+                }
+            }
+            .padding(10)
+            .background(AppPalette.pale).clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+        if chunks.isEmpty {
+            Text("数据库未提供摘要。").font(.body).foregroundStyle(.secondary)
+        } else {
+            ForEach(Array(chunks.enumerated()), id: \.element.id) { index, chunk in
+                if let title = chunk.sectionTitle,
+                   index == 0 || chunks[index - 1].sectionTitle != title {
+                    Text(title).font(.subheadline.bold()).foregroundStyle(AppPalette.teal)
+                        .padding(.top, index == 0 ? 0 : 6)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(chunk.english).font(.body)
+                    if let chinese = chunk.chinese {
+                        Text(chinese).font(.body)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(AppPalette.pale)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    } else if isTranslating {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("中文翻译生成中…").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var downloadSection: some View {
+        if let local = library.localURL(for: paper) {
+            Button { showReader = true } label: {
+                Label("打开 PDF 阅读器", systemImage: "doc.text.magnifyingglass").frame(maxWidth: .infinity).padding()
+            }.buttonStyle(.borderedProminent)
+                .sheet(isPresented: $showReader) { PDFReaderScreen(url: local, title: paper.title) }
+        } else {
+            if paper.canDownloadPDF {
+                Button { Task { await download() } } label: {
+                    Label(isDownloading ? "下载中…" : "下载开放获取 PDF",
+                          systemImage: "arrow.down.circle").frame(maxWidth: .infinity).padding()
+                }.buttonStyle(.borderedProminent).disabled(isDownloading)
+            }
+            if let original = paper.originalURL {
+                Button { openURL(original) } label: {
+                    Label("在浏览器打开原文", systemImage: "safari").frame(maxWidth: .infinity).padding()
+                }.buttonStyle(.bordered)
+            }
+        }
+    }
+
+    /// 清理 HTML、按结构化小标题切分、逐段（约 420 字符一组句子）翻译成中英对照。
+    /// 翻译走免费兜底链（谷歌限流自动重试并切 MyMemory）；失败保留英文并提示重试。
+    @MainActor private func generateBilingual() async {
+        let sections = paper.abstractSections
+        var built: [BilingualChunk] = []
+        for section in sections {
+            for piece in AbstractText.sentenceChunks(of: section.english) {
+                built.append(BilingualChunk(sectionTitle: section.title, english: piece, chinese: nil))
+            }
+        }
+        chunks = built
+        translatedCount = 0
+        translationError = nil
+        guard !built.isEmpty else { return }
         isTranslating = true
         defer { isTranslating = false }
-        do { translatedAbstract = try await TranslationService().translate(paper.abstractText ?? "", settings: settings) }
-        catch { message = error.localizedDescription }
+        let translator = FreeTranslationService()
+        var failures = 0
+        var lastError: Error?
+        for index in chunks.indices {
+            if Task.isCancelled { return }
+            do {
+                chunks[index].chinese = try await translator.translateToChinese(chunks[index].english)
+                translatedCount += 1
+            } catch {
+                failures += 1
+                lastError = error
+            }
+        }
+        if failures > 0 {
+            translationError = failures == chunks.count
+                ? (lastError?.localizedDescription ?? "翻译失败，请稍后重试。")
+                : "有 \(failures) 段翻译失败，已显示英文原文，可点重试补齐。"
+        }
+    }
+
+    @MainActor private func download() async {
+        isDownloading = true
+        defer { isDownloading = false }
+        do {
+            let url = try await LiteratureService().downloadPDF(for: paper)
+            library.addDownloaded(url, for: paper)
+            downloadFailed = false
+            message = "PDF 下载成功。"
+        } catch {
+            downloadFailed = true
+            message = error.localizedDescription
+        }
     }
 }
 
@@ -501,7 +653,7 @@ struct SettingsScreen: View {
                         ForEach(AIProvider.allCases) { provider in Text(provider.rawValue).tag(provider) }
                     }
                     if settings.provider == .googleTranslate {
-                        Label("谷歌翻译免 API Key，开箱即用；长文本自动分块翻译。", systemImage: "checkmark.circle.fill")
+                        Label("谷歌翻译免 API Key，开箱即用；限流时自动重试并切换 MyMemory 兜底。", systemImage: "checkmark.circle.fill")
                             .font(.caption).foregroundStyle(.green)
                         Text("谷歌通道为免费非官方端点，可能偶发限流；需要更稳定的专业译文时可切换到下方 AI 服务商并填写 Key。")
                             .font(.caption2).foregroundStyle(.secondary)
@@ -532,7 +684,7 @@ struct SettingsScreen: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("关于") {
-                    HStack { Text("版本"); Spacer(); Text("1.1.0 · iPhone").foregroundStyle(.secondary) }
+                    HStack { Text("版本"); Spacer(); Text("1.2.0 · iPhone").foregroundStyle(.secondary) }
                     HStack { Text("最低系统"); Spacer(); Text("iOS 17.0").foregroundStyle(.secondary) }
                 }
             }
