@@ -1001,17 +1001,32 @@ struct SettingsScreen: View {
                     Button(isTesting ? "测试中…" : "测试翻译连接") { Task { await testConnection() } }
                         .disabled(isTesting)
                 }
+                Section("MyMemory 免费额度") {
+                    TextField("联系邮箱（选填）", text: $settings.myMemoryEmail)
+                        .keyboardType(.emailAddress)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    if settings.myMemoryEmailInvalid {
+                        Text("邮箱格式不正确，将按匿名额度翻译；请检查后重新填写。")
+                            .font(.caption).foregroundStyle(.red)
+                    }
+                    Text("MyMemory 兜底翻译无需注册或 API Key：匿名约 1000 词/天，填写有效邮箱后约 10000 词/天。邮箱会随翻译请求发送给 MyMemory（de 参数），介意可留空使用匿名额度。")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    if !settings.myMemoryEmail.isEmpty {
+                        Button("清除邮箱", role: .destructive) { settings.myMemoryEmail = "" }
+                    }
+                }
                 Section("PDF 与翻译") {
                     Label("原始 PDF 下载后保存在本机", systemImage: "internaldrive")
                     Label("当前全文翻译导出为纯文本译稿", systemImage: "doc.text")
                     Label("原版排版回填、表格和图片区域识别属于后续增强模块", systemImage: "doc.richtext")
                 }
                 Section("数据与隐私") {
-                    Text("检索使用 Europe PMC、Semantic Scholar、OpenAlex、Crossref 公共 API。翻译时所选文本会发送至谷歌翻译或你配置的 AI 服务商。请勿上传含有患者身份信息的资料。")
+                    Text("检索使用 Europe PMC、Semantic Scholar、OpenAlex、Crossref 公共 API。翻译文本会发送至谷歌翻译、MyMemory 或你配置的 AI 服务商；若填写 MyMemory 联系邮箱，该邮箱也会随请求发送至 MyMemory。请勿上传含有患者身份信息的资料。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("关于") {
-                    HStack { Text("版本"); Spacer(); Text("1.4.0 · iPhone").foregroundStyle(.secondary) }
+                    HStack { Text("版本"); Spacer(); Text("1.6.0 · iPhone").foregroundStyle(.secondary) }
                     HStack { Text("最低系统"); Spacer(); Text("iOS 17.0").foregroundStyle(.secondary) }
                 }
             }

@@ -23,7 +23,7 @@ enum ServiceError: LocalizedError {
         case .missingAPIKey: return "请先在设置中填写 AI API Key。"
         case .invalidAIResponse: return "AI 返回内容为空或格式不正确。"
         case .translationRateLimited:
-            return "免费翻译服务请求过于频繁，已自动重试仍被限流，请稍等一会儿再试，或在设置中切换 AI 翻译引擎。"
+            return "免费翻译额度已用完或请求过于频繁。可稍等再试，或到设置页填写 MyMemory 联系邮箱提升免费额度，也可切换 AI 翻译引擎并填写 API Key。"
         case .network(let detail):
             return "网络连接失败（\(detail)），请检查网络后重试。"
         case .pdfDownloadFailed:
@@ -370,6 +370,23 @@ struct GoogleTranslateService: Sendable {
 /// MyMemory 免费翻译兜底：无 Key 有日配额，q 长度上限约 500 字符，故按约 400 字符分块并发请求。
 /// 同样经全局节流排队；429/配额耗尽统一按限流错误抛出。
 struct MyMemoryTranslateService: Sendable {
+    /// 简单邮箱格式校验：单个 @、本地部分与域名非空、域名含点且点不在首尾、无空格。
+    static func isValidEmail(_ value: String) -> Bool {
+        let email = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !email.contains(where: { $0.isWhitespace }) else { return false }
+        let parts = email.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty else { return false }
+        let domain = parts[1]
+        return domain.contains(".") && !domain.hasPrefix(".") && !domain.hasSuffix(".")
+            && domain.split(separator: ".").allSatisfy { !$0.isEmpty }
+    }
+
+    /// 读取设置中的联系邮箱；为空或格式无效时返回 nil（不发送 de 参数，走匿名额度）。
+    static var contactEmail: String? {
+        let value = UserDefaults.standard.string(forKey: "translation.myMemoryEmail")?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return isValidEmail(value) ? value : nil
+    }
     func translate(_ text: String, targetLanguage: String,
                    priority: TranslationPriority = .normal) async throws -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -379,9 +396,11 @@ struct MyMemoryTranslateService: Sendable {
         }
         let langPair = targetLanguage == "en" ? "zh-CN|en" : "en|zh-CN"
         let chunks = GoogleTranslateService.chunks(of: trimmed, maxLength: 400)
+        // de 是 MyMemory 官方联系邮箱参数：有效邮箱可提升每日免费额度（见设置页说明）。
+        let email = Self.contactEmail
         let parts = try await GoogleTranslateService.translateChunksConcurrently(chunks) { chunk in
             try await TranslationThrottle.shared.run(priority: priority) {
-                try await Self.requestChunk(chunk, langPair: langPair)
+                try await Self.requestChunk(chunk, langPair: langPair, email: email)
             }
         }
         return parts.joined(separator: "\n")
@@ -392,16 +411,18 @@ struct MyMemoryTranslateService: Sendable {
         try await translate(text, targetLanguage: "zh-CN", priority: priority)
     }
 
-    private static func requestChunk(_ chunk: String, langPair: String) async throws -> String {
+    private static func requestChunk(_ chunk: String, langPair: String, email: String?) async throws -> String {
         var components = URLComponents(string: "https://api.mymemory.translated.net/get")
-        components?.queryItems = [
+        var queryItems = [
             URLQueryItem(name: "q", value: chunk),
             URLQueryItem(name: "langpair", value: langPair)
         ]
+        if let email { queryItems.append(URLQueryItem(name: "de", value: email)) }
+        components?.queryItems = queryItems
         guard let url = components?.url else { throw ServiceError.invalidURL }
         var request = URLRequest(url: url)
         request.timeoutInterval = 8
-        request.setValue("StomatoPDFPro/1.4 (iOS)", forHTTPHeaderField: "User-Agent")
+        request.setValue("StomatoPDFPro/1.6 (iOS)", forHTTPHeaderField: "User-Agent")
         let data: Data
         let response: URLResponse
         do {

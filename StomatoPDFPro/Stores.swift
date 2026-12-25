@@ -73,12 +73,22 @@ final class AppSettings: ObservableObject {
     @Published var apiKey: String = "" {
         didSet { KeychainStore.save(apiKey, account: "ai.apiKey") }
     }
+    /// MyMemory 联系邮箱（选填）：有效时随 MyMemory 请求以 de 参数发送，提升免费额度。
+    @Published var myMemoryEmail: String = "" {
+        didSet { UserDefaults.standard.set(myMemoryEmail, forKey: "translation.myMemoryEmail") }
+    }
+    /// 邮箱非空且格式无效时为 true，设置页据此红字提示；无效邮箱不会发送 de 参数。
+    var myMemoryEmailInvalid: Bool {
+        let value = myMemoryEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !value.isEmpty && !MyMemoryTranslateService.isValidEmail(value)
+    }
 
     init() {
         if let raw = UserDefaults.standard.string(forKey: "ai.provider"), let value = AIProvider(rawValue: raw) { provider = value }
         baseURL = UserDefaults.standard.string(forKey: "ai.baseURL") ?? provider.suggestedBaseURL
         model = UserDefaults.standard.string(forKey: "ai.model") ?? provider.suggestedModel
         apiKey = KeychainStore.read(account: "ai.apiKey") ?? ""
+        myMemoryEmail = UserDefaults.standard.string(forKey: "translation.myMemoryEmail") ?? ""
     }
 
     func select(_ newProvider: AIProvider) {
