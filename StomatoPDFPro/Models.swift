@@ -12,7 +12,7 @@ struct DentalPaper: Identifiable, Codable, Hashable {
     let abstractText: String?
     let isOpenAccess: Bool?
     let pdfURL: URL?
-    /// 数据来源名称（Europe PMC / Semantic Scholar / OpenAlex），旧收藏数据无此字段故为可选。
+    /// 数据来源名称（Europe PMC / Semantic Scholar / OpenAlex / Crossref），旧收藏数据无此字段故为可选。
     var source: String? = nil
     /// 检索后自动翻译的中文标题与中文概述（缓存用，可选，兼容旧数据）。
     var chineseTitle: String? = nil
@@ -71,7 +71,7 @@ enum AbstractText {
         "material and methods": "材料与方法", "methodology": "方法",
         "results": "结果", "result": "结果", "findings": "结果",
         "conclusion": "结论", "conclusions": "结论",
-        "discussion": "讨论", "significance": "意义",
+        "discussion": "讨论", "significance": "意义", "abstract": "摘要",
         "clinical significance": "临床意义", "keywords": "关键词"
     ]
 
@@ -85,10 +85,11 @@ enum AbstractText {
 
     static func sections(from raw: String) -> [AbstractSection] {
         var text = raw
-        // 1) <h4>Objective</h4> 等标题标签 -> 占位标记，便于后续切分。
+        // 1) <h4>Objective</h4> 与 Crossref/JATS 的 <jats:title> 等标题标签 -> 占位标记。
         text = replace(pattern: "<h[1-6][^>]*>(.*?)</h[1-6]>", in: text) { "\n\u{1}\($0)\u{2}\n" }
-        // 2) 段落/换行标签 -> 换行；其余标签直接去除。
-        text = replace(pattern: "<br\\s*/?>|</p>|</div>|</li>", in: text) { _ in "\n" }
+        text = replace(pattern: "<(?:jats:)?title[^>]*>(.*?)</(?:jats:)?title>", in: text) { "\n\u{1}\($0)\u{2}\n" }
+        // 2) 段落/换行标签（含 JATS 命名空间）-> 换行；其余标签直接去除。
+        text = replace(pattern: "<br\\s*/?>|</(?:jats:)?p>|</div>|</li>|</(?:jats:)?sec>", in: text) { _ in "\n" }
         text = replace(pattern: "<[^>]+>", in: text) { _ in "" }
         text = decodeEntities(text)
         // 3) 纯文本形式的小标题（如 "Objective:" / "RESULTS."）也转成标记。
@@ -311,5 +312,6 @@ enum LiteratureSource: String, CaseIterable, Identifiable {
     case europePMC = "Europe PMC"
     case semanticScholar = "Semantic Scholar"
     case openAlex = "OpenAlex"
+    case crossref = "Crossref"
     var id: String { rawValue }
 }

@@ -34,65 +34,155 @@ enum ServiceError: LocalizedError {
 
 // MARK: - 免费翻译（谷歌翻译 + MyMemory 兜底）
 
-/// 免费翻译请求节流器：全局串行队列 + 请求间隔，避免检索后逐篇自动翻译触发 429。
-/// 所有谷歌/MyMemory 的单次 HTTP 请求都经此排队，并发为 1、间隔约 800ms。
+/// 翻译请求优先级：详情页对照与检索词转换插队优先，列表自动概述排最后。
+enum TranslationPriority: Int, Sendable {
+    case high = 0
+    case normal = 1
+    case low = 2
+}
+
+/// 免费翻译请求节流器：最多 3 个请求并发、请求启动间隔约 250ms，
+/// 等待队列按优先级排序（高优先级插队到低优先级之前）。
+/// 这样详情页对照翻译不会被列表里 30 篇自动概述堵住，又不至于瞬间打爆免费端点。
 actor TranslationThrottle {
     static let shared = TranslationThrottle()
-    private var busy = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-    private var lastFinishedAt: Date?
-    private let minInterval: TimeInterval = 0.8
+    private let maxConcurrent = 3
+    private let minStartInterval: TimeInterval = 0.25
+    private var activeCount = 0
+    /// 下一个请求最早可启动的时间（启动间隔控制）。
+    private var nextStartAt = Date.distantPast
+    private struct Waiter {
+        let id: UUID
+        let priority: TranslationPriority
+        let continuation: CheckedContinuation<Date, Error>
+    }
+    private var waiters: [Waiter] = []
+    /// 在入队前就已取消的等待者 id（取消回调可能早于入队执行）。
+    private var cancelledIDs: Set<UUID> = []
 
-    func run<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
-        await acquire()
+    nonisolated func run<T: Sendable>(priority: TranslationPriority = .normal,
+                                      _ operation: @Sendable () async throws -> T) async throws -> T {
+        let id = UUID()
         do {
+            let startAt = try await acquire(id: id, priority: priority)
+            let delay = startAt.timeIntervalSinceNow
+            if delay > 0 {
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+            try Task.checkCancellation()
             let value = try await operation()
-            release()
+            await releaseIfNeeded(id: id)
+            await forgetCancelled(id: id)
             return value
         } catch {
-            release()
+            // 排队中被取消时尚未占用槽位，releaseIfNeeded 会自动跳过；其余失败释放槽位。
+            await releaseIfNeeded(id: id)
+            await forgetCancelled(id: id)
             throw error
         }
     }
 
-    private func acquire() async {
-        if busy {
-            await withCheckedContinuation { waiters.append($0) }
-        } else {
-            busy = true
+    /// 占用一个并发槽位，返回该请求最早可启动的时间。
+    /// 有空位且无人排队时立即占用；否则按优先级入队等待 release 唤醒。
+    private func acquire(id: UUID, priority: TranslationPriority) async throws -> Date {
+        if cancelledIDs.remove(id) != nil { throw CancellationError() }
+        if activeCount < maxConcurrent && waiters.isEmpty {
+            activeCount += 1
+            grantedIDs.insert(id)
+            return reserveStartSlot()
         }
-        if let lastFinishedAt {
-            let wait = minInterval - Date().timeIntervalSince(lastFinishedAt)
-            if wait > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Date, Error>) in
+                // 入队前取消回调可能已经跑过：靠 cancelledIDs 兜底，避免永远挂起。
+                if cancelledIDs.remove(id) != nil {
+                    continuation.resume(throwing: CancellationError())
+                } else {
+                    waiters.append(Waiter(id: id, priority: priority, continuation: continuation))
+                }
             }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id) }
+        }
+    }
+
+    private func reserveStartSlot() -> Date {
+        let startAt = max(Date(), nextStartAt)
+        nextStartAt = startAt.addingTimeInterval(minStartInterval)
+        return startAt
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let index = waiters.firstIndex(where: { $0.id == id }) {
+            let waiter = waiters.remove(at: index)
+            waiter.continuation.resume(throwing: CancellationError())
+        } else if !grantedIDs.contains(id) {
+            // 尚未入队时先记下，入队时立即抛取消；已获槽位的靠 run 里的取消检查释放。
+            cancelledIDs.insert(id)
+        }
+    }
+
+    private func forgetCancelled(id: UUID) {
+        cancelledIDs.remove(id)
+    }
+
+    /// 槽位是否已占用由 activeCount 与等待队列共同决定；
+    /// 排队中被取消的请求从未占用槽位，不能误减 activeCount。
+    private var grantedIDs: Set<UUID> = []
+
+    private func releaseIfNeeded(id: UUID) {
+        if grantedIDs.remove(id) != nil {
+            release()
         }
     }
 
     private func release() {
-        lastFinishedAt = Date()
-        if waiters.isEmpty {
-            busy = false
-        } else {
-            // 槽位直接转交给队首等待者，busy 保持 true。
-            waiters.removeFirst().resume()
+        activeCount = max(0, activeCount - 1)
+        // 按优先级（高→低、同级先来先服务）唤醒等待者填满空位。
+        while activeCount < maxConcurrent && !waiters.isEmpty {
+            let bestIndex = waiters.indices.min { a, b in
+                waiters[a].priority.rawValue < waiters[b].priority.rawValue
+            } ?? waiters.startIndex
+            let waiter = waiters.remove(at: bestIndex)
+            activeCount += 1
+            grantedIDs.insert(waiter.id)
+            waiter.continuation.resume(returning: reserveStartSlot())
         }
     }
 }
 
-/// 免费翻译入口：先谷歌翻译，失败（限流/网络/格式）自动切 MyMemory；
+/// 免费翻译入口：先谷歌翻译，失败（限流/超时/格式）自动切 MyMemory；
 /// 两者都失败时按原因抛出限流或网络错误，便于 UI 区分提示。
-struct FreeTranslationService {
-    func translateToChinese(_ text: String) async throws -> String {
+/// 支持英→中（摘要翻译）与中→英（中文检索词转换）两个方向。
+struct FreeTranslationService: Sendable {
+    func translateToChinese(_ text: String,
+                            priority: TranslationPriority = .normal) async throws -> String {
+        try await translate(text, targetLanguage: "zh-CN", priority: priority)
+    }
+
+    func translateToEnglish(_ text: String,
+                            priority: TranslationPriority = .high) async throws -> String {
+        try await translate(text, targetLanguage: "en", priority: priority)
+    }
+
+    private func translate(_ text: String, targetLanguage: String,
+                           priority: TranslationPriority) async throws -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        if GoogleTranslateService.isMostlyChinese(trimmed) { return trimmed }
+        if targetLanguage == "zh-CN" && GoogleTranslateService.isMostlyChinese(trimmed) {
+            return trimmed
+        }
         do {
-            return try await GoogleTranslateService().translateToChinese(trimmed)
+            return try await GoogleTranslateService().translate(
+                trimmed, targetLanguage: targetLanguage, priority: priority)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             let googleError = error
             do {
-                return try await MyMemoryTranslateService().translateToChinese(trimmed)
+                return try await MyMemoryTranslateService().translate(
+                    trimmed, targetLanguage: targetLanguage, priority: priority)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 throw Self.preferredError(google: googleError, fallback: error)
             }
@@ -135,60 +225,88 @@ extension ServiceError: Equatable {
 
 /// 免 Key 的 Google Translate 通道。
 /// 使用 translate.googleapis.com 的 gtx 非官方端点：无配额保证、可能被限流，
-/// 因此经全局节流串行请求、分块（约 1200 字符）、429 指数退避重试最多 2 次。
-struct GoogleTranslateService {
-    /// 翻译为简体中文。长文本按段落/句号切成约 1200 字符的块逐块请求后拼接。
-    func translateToChinese(_ text: String) async throws -> String {
+/// 因此经全局节流（并发 3、启动间隔约 250ms、按优先级排队）请求；
+/// 单请求超时 8 秒，超时/限流快速切 MyMemory 兜底，不再长时间干等。
+struct GoogleTranslateService: Sendable {
+    /// 翻译到指定目标语言（zh-CN / en）。长文本按段落/句号切成约 1200 字符的块并发请求后拼接。
+    func translate(_ text: String, targetLanguage: String,
+                   priority: TranslationPriority = .normal) async throws -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        // 已是中文为主的文本直接返回，避免无谓请求与误译术语。
-        if Self.isMostlyChinese(trimmed) { return trimmed }
-        var parts: [String] = []
-        for chunk in Self.chunks(of: trimmed, maxLength: 1200) {
-            parts.append(try await translateChunkWithRetry(chunk))
+        // 已是中文为主的文本译中时直接返回，避免无谓请求与误译术语。
+        if targetLanguage == "zh-CN" && Self.isMostlyChinese(trimmed) { return trimmed }
+        let chunks = Self.chunks(of: trimmed, maxLength: 1200)
+        let parts = try await Self.translateChunksConcurrently(chunks) { chunk in
+            try await self.translateChunkWithRetry(chunk, targetLanguage: targetLanguage, priority: priority)
         }
         return parts.joined(separator: "\n")
     }
 
-    /// 429 时指数退避（约 1.5s、3s）重试最多 2 次；退避期间占用节流槽位，
-    /// 相当于全局暂停，避免队列里后续请求继续撞限流。
-    private func translateChunkWithRetry(_ chunk: String) async throws -> String {
-        // 整个重试过程占住节流槽位，退避期间队列暂停，避免后续请求继续撞限流。
-        try await TranslationThrottle.shared.run {
-            var lastError: Error = ServiceError.badResponse
-            for attempt in 0...2 {
-                do {
-                    return try await Self.requestChunk(chunk)
-                } catch let error as ServiceError where error == .translationRateLimited {
-                    lastError = error
-                    if attempt < 2 {
-                        let backoff = attempt == 0 ? 1.5 : 3.0
-                        try? await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))
-                    }
-                }
-            }
-            throw lastError
-        }
+    func translateToChinese(_ text: String,
+                            priority: TranslationPriority = .normal) async throws -> String {
+        try await translate(text, targetLanguage: "zh-CN", priority: priority)
     }
 
-    private static func requestChunk(_ chunk: String) async throws -> String {
+    /// 多块并发翻译并保持原顺序；任一块失败即取消其余块、整体抛错走兜底通道。
+    static func translateChunksConcurrently(
+        _ chunks: [String],
+        translateOne: @escaping @Sendable (String) async throws -> String
+    ) async throws -> [String] {
+        if chunks.count == 1 { return [try await translateOne(chunks[0])] }
+        var results = [String?](repeating: nil, count: chunks.count)
+        try await withThrowingTaskGroup(of: (Int, String).self) { group in
+            for (index, chunk) in chunks.enumerated() {
+                group.addTask { (index, try await translateOne(chunk)) }
+            }
+            for try await (index, translated) in group {
+                results[index] = translated
+            }
+        }
+        return results.map { $0 ?? "" }
+    }
+
+    /// 高优先级（详情页/检索词）限流时不重试、立即抛错切 MyMemory，避免干等；
+    /// 普通/低优先级退避约 1 秒重试 1 次。每次尝试单独排队，不长期占槽。
+    private func translateChunkWithRetry(_ chunk: String, targetLanguage: String,
+                                         priority: TranslationPriority) async throws -> String {
+        let maxAttempts = priority == .high ? 1 : 2
+        var lastError: Error = ServiceError.badResponse
+        for attempt in 0..<maxAttempts {
+            do {
+                return try await TranslationThrottle.shared.run(priority: priority) {
+                    try await Self.requestChunk(chunk, targetLanguage: targetLanguage)
+                }
+            } catch let error as ServiceError where error == .translationRateLimited {
+                lastError = error
+                if attempt + 1 < maxAttempts {
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                }
+            }
+        }
+        throw lastError
+    }
+
+    private static func requestChunk(_ chunk: String, targetLanguage: String) async throws -> String {
         var components = URLComponents(string: "https://translate.googleapis.com/translate_a/single")
         components?.queryItems = [
             URLQueryItem(name: "client", value: "gtx"),
             URLQueryItem(name: "sl", value: "auto"),
-            URLQueryItem(name: "tl", value: "zh-CN"),
+            URLQueryItem(name: "tl", value: targetLanguage),
             URLQueryItem(name: "dt", value: "t"),
             URLQueryItem(name: "q", value: chunk)
         ]
         guard let url = components?.url else { throw ServiceError.invalidURL }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 20
+        // 8 秒超时：免费端点卡住时快速切 MyMemory，而不是等 20 秒。
+        request.timeoutInterval = 8
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
                          forHTTPHeaderField: "User-Agent")
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await URLSession.shared.data(for: request)
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
         } catch let error as URLError {
             throw ServiceError.network(error.localizedDescription)
         }
@@ -249,36 +367,47 @@ struct GoogleTranslateService {
     }
 }
 
-/// MyMemory 免费翻译兜底：无 Key 有日配额，q 长度上限约 500 字符，故按约 400 字符分块。
-/// 同样经全局节流串行请求；429/配额耗尽统一按限流错误抛出。
-struct MyMemoryTranslateService {
-    func translateToChinese(_ text: String) async throws -> String {
+/// MyMemory 免费翻译兜底：无 Key 有日配额，q 长度上限约 500 字符，故按约 400 字符分块并发请求。
+/// 同样经全局节流排队；429/配额耗尽统一按限流错误抛出。
+struct MyMemoryTranslateService: Sendable {
+    func translate(_ text: String, targetLanguage: String,
+                   priority: TranslationPriority = .normal) async throws -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        if GoogleTranslateService.isMostlyChinese(trimmed) { return trimmed }
-        var parts: [String] = []
-        for chunk in GoogleTranslateService.chunks(of: trimmed, maxLength: 400) {
-            parts.append(try await TranslationThrottle.shared.run {
-                try await Self.requestChunk(chunk)
-            })
+        if targetLanguage == "zh-CN" && GoogleTranslateService.isMostlyChinese(trimmed) {
+            return trimmed
+        }
+        let langPair = targetLanguage == "en" ? "zh-CN|en" : "en|zh-CN"
+        let chunks = GoogleTranslateService.chunks(of: trimmed, maxLength: 400)
+        let parts = try await GoogleTranslateService.translateChunksConcurrently(chunks) { chunk in
+            try await TranslationThrottle.shared.run(priority: priority) {
+                try await Self.requestChunk(chunk, langPair: langPair)
+            }
         }
         return parts.joined(separator: "\n")
     }
 
-    private static func requestChunk(_ chunk: String) async throws -> String {
+    func translateToChinese(_ text: String,
+                            priority: TranslationPriority = .normal) async throws -> String {
+        try await translate(text, targetLanguage: "zh-CN", priority: priority)
+    }
+
+    private static func requestChunk(_ chunk: String, langPair: String) async throws -> String {
         var components = URLComponents(string: "https://api.mymemory.translated.net/get")
         components?.queryItems = [
             URLQueryItem(name: "q", value: chunk),
-            URLQueryItem(name: "langpair", value: "en|zh-CN")
+            URLQueryItem(name: "langpair", value: langPair)
         ]
         guard let url = components?.url else { throw ServiceError.invalidURL }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 20
-        request.setValue("StomatoPDFPro/1.2 (iOS)", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 8
+        request.setValue("StomatoPDFPro/1.4 (iOS)", forHTTPHeaderField: "User-Agent")
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await URLSession.shared.data(for: request)
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
         } catch let error as URLError {
             throw ServiceError.network(error.localizedDescription)
         }
@@ -307,11 +436,13 @@ struct MyMemoryTranslateService {
 
 // MARK: - 文献检索（多数据源）
 
-/// 多数据源学术检索：Europe PMC + Semantic Scholar + OpenAlex 并行查询、合并去重。
-/// 谷歌学术无官方 API、直接抓取会被封，故用这三个开放数据源等价替代。
+/// 多数据源学术检索：Europe PMC + Semantic Scholar + OpenAlex + Crossref 并行查询、合并去重。
+/// 谷歌学术无官方 API、直接抓取会被封，故用这些开放数据源等价替代。
 /// 中国文献：OpenAlex 用 authorships.institutions.country_code:CN 过滤（机构所在国为中国，
 /// 可覆盖华西口腔等国内机构在国际期刊发表的文献）；Europe PMC 用 AFF 机构字段；
 /// Semantic Scholar 无机构国别过滤，退而在检索词后附加 China。
+/// Crossref 收录中华口腔医学杂志等中文期刊的 DOI 元数据，用原始中文词与英文词各查一次，
+/// 补齐前三个数据源搜不到的中文类文献。
 final class LiteratureService: @unchecked Sendable { // 无状态，并行检索可安全共享
     /// 兼容旧调用：仅 Europe PMC。
     func search(keyword: String, from: String, to: String, onlyOA: Bool) async throws -> [DentalPaper] {
@@ -321,24 +452,47 @@ final class LiteratureService: @unchecked Sendable { // 无状态，并行检索
 
     func search(keyword: String, from: String, to: String, onlyOA: Bool,
                 sources: Set<LiteratureSource>, chinaOnly: Bool) async throws -> [DentalPaper] {
-        let terms = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !terms.isEmpty, !sources.isEmpty else { throw ServiceError.noResults }
+        try await search(originalKeyword: keyword, englishKeyword: keyword,
+                         from: from, to: to, onlyOA: onlyOA, sources: sources, chinaOnly: chinaOnly)
+    }
+
+    /// originalKeyword 为用户输入的原始词（可能含中文），englishKeyword 为转换后的英文检索词。
+    /// Europe PMC / Semantic Scholar / OpenAlex 用英文词；Crossref 用原始词+英文词各查一次，
+    /// 这样中文期刊文献（如中华口腔医学杂志）也能被搜到。
+    func search(originalKeyword: String, englishKeyword: String,
+                from: String, to: String, onlyOA: Bool,
+                sources: Set<LiteratureSource>, chinaOnly: Bool) async throws -> [DentalPaper] {
+        let original = originalKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let english = englishKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let terms = english.isEmpty ? original : english
+        guard !terms.isEmpty || !original.isEmpty, !sources.isEmpty else {
+            throw ServiceError.noResults
+        }
 
         // 并行请求各数据源；任一失败只丢弃该源，不影响其他源。
         let batches: [[DentalPaper]] = await withTaskGroup(of: [DentalPaper].self) { group in
             for source in sources {
-                group.addTask {
-                    do {
-                        switch source {
-                        case .europePMC:
-                            return try await self.searchEuropePMC(keyword: terms, from: from, to: to, onlyOA: onlyOA, chinaOnly: chinaOnly)
-                        case .semanticScholar:
-                            return try await self.searchSemanticScholar(keyword: terms, from: from, to: to, onlyOA: onlyOA, chinaOnly: chinaOnly)
-                        case .openAlex:
-                            return try await self.searchOpenAlex(keyword: terms, from: from, to: to, onlyOA: onlyOA, chinaOnly: chinaOnly)
+                switch source {
+                case .europePMC:
+                    group.addTask {
+                        (try? await self.searchEuropePMC(keyword: terms, from: from, to: to, onlyOA: onlyOA, chinaOnly: chinaOnly)) ?? []
+                    }
+                case .semanticScholar:
+                    group.addTask {
+                        (try? await self.searchSemanticScholar(keyword: terms, from: from, to: to, onlyOA: onlyOA, chinaOnly: chinaOnly)) ?? []
+                    }
+                case .openAlex:
+                    group.addTask {
+                        (try? await self.searchOpenAlex(keyword: terms, from: from, to: to, onlyOA: onlyOA, chinaOnly: chinaOnly)) ?? []
+                    }
+                case .crossref:
+                    // 原始中文词与英文词各查一次（相同则只查一次），覆盖中文期刊元数据。
+                    var crossrefTerms = [original]
+                    if !english.isEmpty && english != original { crossrefTerms.append(english) }
+                    for term in crossrefTerms where !term.isEmpty {
+                        group.addTask {
+                            (try? await self.searchCrossref(keyword: term, from: from, to: to)) ?? []
                         }
-                    } catch {
-                        return []
                     }
                 }
             }
@@ -459,11 +613,31 @@ final class LiteratureService: @unchecked Sendable { // 无状态，并行检索
         return (decoded.results ?? []).compactMap { $0.toPaper() }
     }
 
+    // MARK: Crossref
+
+    /// Crossref 书目检索：中文期刊（如中华口腔医学杂志）在 Crossref 注册了 DOI 元数据，
+    /// 用中文原词也能命中。Crossref 的 OA 元数据不完整（中文期刊多无 license 字段），
+    /// 若按 onlyOA 过滤会把中文文献全滤掉，故此处保留书目记录、只标注 OA 状态，
+    /// PDF 下载仍走 DOI 的 Unpaywall 兜底；年份范围用 filter 限定。
+    private func searchCrossref(keyword: String, from: String, to: String) async throws -> [DentalPaper] {
+        var components = URLComponents(string: "https://api.crossref.org/works")
+        components?.queryItems = [
+            URLQueryItem(name: "query.bibliographic", value: keyword),
+            URLQueryItem(name: "rows", value: "20"),
+            URLQueryItem(name: "select", value: "title,author,container-title,published,issued,DOI,abstract,URL,link,license"),
+            URLQueryItem(name: "filter", value: "from-pub-date:\(from)-01-01,until-pub-date:\(to)-12-31")
+        ]
+        let data = try await get(components?.url)
+        let decoded = try JSONDecoder().decode(CrossrefResponse.self, from: data)
+        return (decoded.message?.items ?? []).compactMap { $0.toPaper() }
+    }
+
     private func get(_ url: URL?) async throws -> Data {
         guard let url else { throw ServiceError.invalidURL }
         var request = URLRequest(url: url)
         request.timeoutInterval = 30
-        request.setValue("StomatoPDFPro/1.2 (iOS)", forHTTPHeaderField: "User-Agent")
+        // Crossref 建议在 UA 中标识应用（polite pool）；其余数据源同样适用。
+        request.setValue("StomatoPDFPro/1.4 (iOS; mailto:app@example.com)", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw ServiceError.badResponse }
         guard (200..<300).contains(http.statusCode) else { throw ServiceError.http(http.statusCode) }
@@ -658,6 +832,88 @@ struct OpenAlexResponse: Decodable {
                 isOpenAccess: openAccess?.isOA ?? false,
                 pdfURL: pdfString.flatMap(URL.init(string:)),
                 source: LiteratureSource.openAlex.rawValue
+            )
+        }
+    }
+}
+
+// MARK: Crossref 解码
+
+struct CrossrefResponse: Decodable {
+    let message: Message?
+    struct Message: Decodable { let items: [Item]? }
+    struct Item: Decodable {
+        let title: [String]?
+        let author: [Author]?
+        let containerTitle: [String]?
+        let published: DateParts?
+        let issued: DateParts?
+        let doi: String?
+        let abstract: String?
+        let url: String?
+        let link: [Link]?
+        let license: [License]?
+
+        enum CodingKeys: String, CodingKey {
+            case title, author, published, issued, abstract, link, license
+            case containerTitle = "container-title"
+            case doi = "DOI"
+            case url = "URL"
+        }
+        struct Author: Decodable {
+            let family: String?
+            let given: String?
+            let name: String?
+            var displayName: String? {
+                if let name, !name.isEmpty { return name }
+                let family = family ?? ""
+                let given = given ?? ""
+                if family.isEmpty && given.isEmpty { return nil }
+                // 中文姓名姓+名连写，英文名按「名 姓」展示。
+                let hasChinese = (family + given).unicodeScalars.contains {
+                    $0.value >= 0x4E00 && $0.value <= 0x9FFF
+                }
+                return hasChinese ? family + given : "\(given) \(family)".trimmingCharacters(in: .whitespaces)
+            }
+        }
+        struct DateParts: Decodable {
+            let dateParts: [[Int]]?
+            enum CodingKeys: String, CodingKey { case dateParts = "date-parts" }
+            var year: Int? { dateParts?.first?.first }
+        }
+        struct Link: Decodable {
+            let url: String?
+            let contentType: String?
+            enum CodingKeys: String, CodingKey {
+                case url = "URL"
+                case contentType = "content-type"
+            }
+        }
+        struct License: Decodable {
+            let url: String?
+            enum CodingKeys: String, CodingKey { case url = "URL" }
+        }
+
+        func toPaper() -> DentalPaper? {
+            guard let title = title?.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty else { return nil }
+            let pdfString = link?.first(where: {
+                ($0.contentType ?? "").lowercased().contains("pdf")
+            })?.url
+            let authors = (author ?? []).compactMap(\.displayName).joined(separator: ", ")
+            return DentalPaper(
+                title: title,
+                authorString: authors.isEmpty ? nil : authors,
+                journalTitle: containerTitle?.first,
+                pubYear: (published?.year ?? issued?.year).map(String.init),
+                doi: doi,
+                pmcid: nil,
+                pmid: nil,
+                // Crossref 摘要是 JATS XML，清理标签后存纯文本（详情页再做结构化切分）。
+                abstractText: abstract.map { AbstractText.cleaned($0) },
+                isOpenAccess: !(license ?? []).isEmpty || pdfString != nil,
+                pdfURL: pdfString.flatMap(URL.init(string:)),
+                source: LiteratureSource.crossref.rawValue
             )
         }
     }

@@ -18,6 +18,13 @@ struct DentalTermEntry: Identifiable, Hashable {
     }
 }
 
+/// 中文检索词经内置词典最长匹配切分后的一段。
+/// needsTranslation 为 true 表示词典未覆盖、仍含中文，需再走在线翻译（zh→en）。
+struct DentalSearchTermSegment: Equatable {
+    let text: String
+    let needsTranslation: Bool
+}
+
 enum DentalDictionary {
     static let categories = ["种植", "牙周", "正畸", "修复", "牙体牙髓", "颌面外科", "材料", "影像与诊断", "通用", "口腔解剖", "口腔修复", "口腔种植", "咬合与颌学", "口腔颌面外科", "颞下颌关节", "麻醉与镇痛", "口腔黏膜", "儿童口腔", "口腔影像", "口腔材料", "口腔预防", "口腔病理", "数字化口腔", "科研与统计"]
 
@@ -1582,6 +1589,68 @@ enum DentalDictionary {
         let q = chinese.trimmingCharacters(in: .whitespacesAndNewlines)
         return entries.first(where: { $0.chinese == q })?.english
             ?? entries.first(where: { $0.chinese.contains(q) && !q.isEmpty })?.english
+    }
+
+    /// 中文 → 英文的词典条目索引：按中文长度降序（最长匹配优先），
+    /// 同一中文有多个英文译名时保留词典中先出现的一条（多为核心分类的规范译名）。
+    private static let chineseToEnglishByLength: [(chinese: String, english: String)] = {
+        var seen = Set<String>()
+        var pairs: [(chinese: String, english: String)] = []
+        for entry in entries where !entry.chinese.isEmpty && seen.insert(entry.chinese).inserted {
+            pairs.append((entry.chinese, entry.english))
+        }
+        return pairs.sorted { $0.chinese.count > $1.chinese.count }
+    }()
+
+    /// 把中文（或中英混合）检索词切段：词典命中的中文直接替换为英文，
+    /// 未命中的中文连续片段标记 needsTranslation，交由调用方在线翻译后拼接。
+    /// 例：「即刻种植 软组织」→ [immediate implant placement][ ][soft tissue]；
+    /// 「中华口腔」词典无整词命中时整段标记待翻译，不会残留旧英文检索词。
+    static func searchTermSegments(forChinese text: String) -> [DentalSearchTermSegment] {
+        var segments: [DentalSearchTermSegment] = []
+        var unresolved = ""
+        func flushUnresolved() {
+            guard !unresolved.isEmpty else { return }
+            segments.append(DentalSearchTermSegment(text: unresolved, needsTranslation: true))
+            unresolved = ""
+        }
+        var index = text.startIndex
+        while index < text.endIndex {
+            let rest = text[index...]
+            // 最长匹配：索引已按中文长度降序，首个前缀命中即最长。
+            if let hit = chineseToEnglishByLength.first(where: { rest.hasPrefix($0.chinese) }) {
+                flushUnresolved()
+                segments.append(DentalSearchTermSegment(text: hit.english, needsTranslation: false))
+                index = text.index(index, offsetBy: hit.chinese.count)
+                continue
+            }
+            let character = text[index]
+            if character.isWhitespace || character.isPunctuation {
+                flushUnresolved()
+                segments.append(DentalSearchTermSegment(text: String(character), needsTranslation: false))
+            } else if character.isASCII {
+                // 已输入的英文/数字原样保留，并与相邻英文合并成一段。
+                flushUnresolved()
+                if let last = segments.last, !last.needsTranslation,
+                   last.text.last?.isASCII == true, last.text.last?.isWhitespace == false {
+                    segments[segments.count - 1] =
+                        DentalSearchTermSegment(text: last.text + String(character), needsTranslation: false)
+                } else {
+                    segments.append(DentalSearchTermSegment(text: String(character), needsTranslation: false))
+                }
+            } else {
+                unresolved.append(character)
+            }
+            index = text.index(after: index)
+        }
+        flushUnresolved()
+        return segments
+    }
+
+    /// 仅用内置词典把中文检索词转英文（未命中部分保留中文），供离线/同步场景兜底。
+    static func englishSearchTerm(forChinese text: String) -> String {
+        searchTermSegments(forChinese: text).map(\.text).joined(separator: " ")
+            .components(separatedBy: .whitespaces).filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     /// 在待译文本中命中的术语（英文或缩写出现），供 AI 翻译指令注入，最多 20 条。

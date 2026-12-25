@@ -12,7 +12,18 @@ struct SearchScreen: View {
     @State private var useEuropePMC = true
     @State private var useSemanticScholar = true
     @State private var useOpenAlex = true
+    @State private var useCrossref = true
     @State private var chinaOnly = false
+    /// 用户手动编辑英文检索词时对应的中文词：手动值为准；
+    /// 中文词再变化后手动值失效，重新自动转换，避免拿旧英文词检索。
+    @State private var manualEnglishForKeyword: String?
+    @State private var isConvertingKeyword = false
+    @State private var keywordConversionTask: Task<Void, Never>?
+    @State private var overviewTask: Task<Void, Never>?
+    /// 中文词 → 英文检索词转换缓存，避免重复请求。
+    @State private var keywordConversionCache: [String: String] = [:]
+    private enum SearchField: Hashable { case keyword, englishKeyword, fromYear, toYear }
+    @FocusState private var focusedField: SearchField?
     /// 中文概述缓存：paper.id -> (中文标题, 中文概述)，避免重复翻译。
     @State private var overviewCache: [String: (title: String, overview: String)] = [:]
     /// 检索代际：新检索开始后，旧的概述翻译任务自动停止，避免无谓请求触发限流。
@@ -48,21 +59,32 @@ struct SearchScreen: View {
                                 localPDF: library.localURL(for: paper),
                                 onSave: { library.toggle(paper) },
                                 onSelect: { toggleSelection(paper) },
-                                onOpen: { selectedPaper = paper }
+                                onOpen: {
+                                    // 打开详情时取消列表概述队列，翻译资源让给详情页对照翻译。
+                                    overviewTask?.cancel()
+                                    selectedPaper = paper
+                                }
                             )
                         }
                     } else if !isSearching {
-                        ContentUnavailableView("开始检索口腔医学文献", systemImage: "doc.text.magnifyingglass", description: Text("支持中文或英文关键词。检索数据来自 Europe PMC、Semantic Scholar 与 OpenAlex，结果以数据库实际收录为准。"))
+                        ContentUnavailableView("开始检索口腔医学文献", systemImage: "doc.text.magnifyingglass", description: Text("支持中文或英文关键词，中文会自动转换成英文检索词。检索数据来自 Europe PMC、Semantic Scholar、OpenAlex 与 Crossref（含中文期刊），结果以数据库实际收录为准。"))
                             .padding(.top, 28)
                     }
                 }
                 .padding()
             }
+            // 滑动页面即可收起键盘，避免数字键盘卡在检索界面。
+            .scrollDismissesKeyboard(.interactively)
             .background(AppPalette.canvas)
             .navigationTitle("口腔文献翻译助手")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Image(systemName: "cross.case.fill").foregroundStyle(AppPalette.teal)
+                }
+                // 数字键盘没有回车键，给它加「完成」按钮收键盘。
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { focusedField = nil }
                 }
             }
             .overlay {
@@ -71,7 +93,12 @@ struct SearchScreen: View {
             .alert("提示", isPresented: Binding(get: { alertMessage != nil }, set: { if !$0 { alertMessage = nil } })) {
                 Button("知道了", role: .cancel) { alertMessage = nil }
             } message: { Text(alertMessage ?? "") }
-            .sheet(item: $selectedPaper) { paper in PaperDetailScreen(paper: paper) }
+            .sheet(item: $selectedPaper, onDismiss: {
+                // 详情关闭后恢复未完成的列表中文概述翻译（已译的走缓存不重复请求）。
+                guard !papers.isEmpty else { return }
+                let generation = searchGeneration
+                overviewTask = Task { await translateOverviews(generation: generation) }
+            }) { paper in PaperDetailScreen(paper: paper) }
         }
     }
 
@@ -83,27 +110,41 @@ struct SearchScreen: View {
                 TextField("输入中文或英文口腔医学关键词", text: $keyword)
                     .textInputAutocapitalization(.never)
                     .submitLabel(.search)
+                    .focused($focusedField, equals: .keyword)
                     .onSubmit { Task { await runSearch() } }
+                    .onChange(of: keyword) { _, newValue in
+                        scheduleKeywordConversion(for: newValue)
+                    }
             }
             .padding(13).background(Color(uiColor: .secondarySystemBackground)).clipShape(RoundedRectangle(cornerRadius: 12))
             HStack {
                 Image(systemName: "globe").foregroundStyle(.teal)
-                TextField("英文检索词", text: $englishKeyword).font(.subheadline)
-                Button("术语转换") { englishKeyword = DentalTermMapper.map(keyword) }
-                    .font(.caption.weight(.semibold))
+                TextField("英文检索词（中文自动转换，可手动改）", text: englishKeywordBinding)
+                    .font(.subheadline)
+                    .textInputAutocapitalization(.never)
+                    .focused($focusedField, equals: .englishKeyword)
+                if isConvertingKeyword {
+                    ProgressView().controlSize(.small)
+                }
+                Button("术语转换") {
+                    Task { await convertKeywordToEnglish(force: true) }
+                }
+                .font(.caption.weight(.semibold))
             }
             .padding(11).background(AppPalette.pale).clipShape(RoundedRectangle(cornerRadius: 10))
             HStack(spacing: 10) {
-                yearInput("起始年份", value: $fromYear)
-                yearInput("截止年份", value: $toYear)
+                yearInput("起始年份", value: $fromYear, field: .fromYear)
+                yearInput("截止年份", value: $toYear, field: .toYear)
             }
             Toggle("仅显示开放获取文献", isOn: $onlyOA).font(.subheadline)
             VStack(alignment: .leading, spacing: 6) {
                 Text("数据源").font(.caption).foregroundStyle(.secondary)
-                HStack(spacing: 14) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 118), alignment: .leading)],
+                          alignment: .leading, spacing: 8) {
                     Toggle("Europe PMC", isOn: $useEuropePMC)
                     Toggle("Semantic Scholar", isOn: $useSemanticScholar)
                     Toggle("OpenAlex", isOn: $useOpenAlex)
+                    Toggle("Crossref", isOn: $useCrossref)
                 }
                 .font(.caption).toggleStyle(.button)
             }
@@ -120,12 +161,15 @@ struct SearchScreen: View {
                                  english: "immediate implant placement", china: false)
                 }
             }
-            Button { Task { await runSearch() } } label: {
+            Button {
+                focusedField = nil
+                Task { await runSearch() }
+            } label: {
                 Label("检索学术文献", systemImage: "magnifyingglass")
                     .frame(maxWidth: .infinity).padding(.vertical, 13)
             }
             .buttonStyle(.borderedProminent)
-            Text("数据源：Europe PMC · Semantic Scholar · OpenAlex（谷歌学术无官方 API，以开放学术数据源替代）").font(.caption2).foregroundStyle(.secondary)
+            Text("数据源：Europe PMC · Semantic Scholar · OpenAlex · Crossref（谷歌学术无官方 API，以开放学术数据源替代；Crossref 覆盖中华口腔医学杂志等中文期刊）").font(.caption2).foregroundStyle(.secondary)
         }
         .padding(16)
         .background(.background)
@@ -137,6 +181,8 @@ struct SearchScreen: View {
         Button(title) {
             keyword = chinese
             englishKeyword = english
+            // 预设的英文词视为手动指定，自动转换不覆盖（中文词再变则失效）。
+            manualEnglishForKeyword = chinese
             chinaOnly = china
         }
         .font(.caption.weight(.semibold))
@@ -144,75 +190,228 @@ struct SearchScreen: View {
         .background(AppPalette.pale).clipShape(Capsule())
     }
 
-    private func yearInput(_ title: String, value: Binding<String>) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+    /// 年份输入：可手动输入，也可点右侧子菜单选年份或快捷范围（近1/3/5/10年）。
+    private func yearInput(_ title: String, value: Binding<String>, field: SearchField) -> some View {
+        let currentYear = Calendar.current.component(.year, from: Date())
+        var yearOptions = [2000, 2005, 2010, 2015, 2018, 2020, 2022, 2023, 2024, 2025, 2026]
+        if !yearOptions.contains(currentYear) { yearOptions.append(currentYear) }
+        return VStack(alignment: .leading, spacing: 5) {
             Text(title).font(.caption).foregroundStyle(.secondary)
-            TextField("2026", text: value).keyboardType(.numberPad)
-                .padding(10).background(Color(uiColor: .secondarySystemBackground)).clipShape(RoundedRectangle(cornerRadius: 9))
+            HStack(spacing: 6) {
+                TextField(String(currentYear), text: value)
+                    .keyboardType(.numberPad)
+                    .focused($focusedField, equals: field)
+                Menu {
+                    ForEach(yearOptions, id: \.self) { year in
+                        Button {
+                            value.wrappedValue = String(year)
+                            focusedField = nil
+                        } label: {
+                            if value.wrappedValue == String(year) {
+                                Label(String(year), systemImage: "checkmark")
+                            } else {
+                                Text(String(year))
+                            }
+                        }
+                    }
+                    Divider()
+                    ForEach([1, 3, 5, 10], id: \.self) { span in
+                        Button("近\(span)年") {
+                            fromYear = String(currentYear - span)
+                            toYear = String(currentYear)
+                            focusedField = nil
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption.weight(.semibold)).foregroundStyle(AppPalette.teal)
+                        .padding(6).background(AppPalette.pale).clipShape(Circle())
+                }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .background(Color(uiColor: .secondarySystemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 9))
         }
     }
 
+    /// 英文检索词的自定义绑定：用户手动编辑时记录对应的中文词，
+    /// 自动转换不覆盖手动值；程序自动填充直接改 englishKeyword，不经此绑定。
+    private var englishKeywordBinding: Binding<String> {
+        Binding(
+            get: { englishKeyword },
+            set: { newValue in
+                englishKeyword = newValue
+                manualEnglishForKeyword = keyword
+            }
+        )
+    }
+
+    private static func containsChinese(_ text: String) -> Bool {
+        text.unicodeScalars.contains { $0.value >= 0x4E00 && $0.value <= 0x9FFF }
+    }
+
+    /// 中文词变化后防抖自动转换英文检索词，避免逐字输入时频繁请求。
+    private func scheduleKeywordConversion(for newKeyword: String) {
+        keywordConversionTask?.cancel()
+        guard manualEnglishForKeyword != newKeyword else { return }
+        keywordConversionTask = Task {
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard !Task.isCancelled else { return }
+            await convertKeywordToEnglish()
+        }
+    }
+
+    /// 把中文检索词转成英文并填入英文框：
+    /// 先查内置词典中→英最长匹配替换，剩余中文用谷歌翻译 zh→en（失败切 MyMemory）；
+    /// 用户已手动改英文框（且中文词未变）时以手动为准，除非 force（点「术语转换」）。
+    @MainActor private func convertKeywordToEnglish(force: Bool = false) async {
+        let snapshot = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !snapshot.isEmpty else { return }
+        if !force && manualEnglishForKeyword == snapshot { return }
+        if !Self.containsChinese(snapshot) {
+            // 纯英文输入时英文框同步为输入本身，不再残留旧检索词。
+            if force || manualEnglishForKeyword != snapshot {
+                englishKeyword = snapshot
+            }
+            return
+        }
+        if let cached = keywordConversionCache[snapshot] {
+            englishKeyword = cached
+            if force { manualEnglishForKeyword = nil }
+            return
+        }
+        isConvertingKeyword = true
+        defer { isConvertingKeyword = false }
+        let segments = DentalDictionary.searchTermSegments(forChinese: snapshot)
+        var parts: [String] = []
+        for segment in segments {
+            let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            if segment.needsTranslation {
+                // 词典未覆盖的中文片段在线翻译；失败则保留中文片段
+                // （Crossref 仍可用原始中文词检索），但绝不沿用旧英文词。
+                let translated = try? await FreeTranslationService()
+                    .translateToEnglish(text, priority: .high)
+                parts.append((translated?.isEmpty == false) ? translated! : text)
+            } else {
+                parts.append(text)
+            }
+        }
+        let converted = parts.joined(separator: " ")
+            .components(separatedBy: .whitespaces).filter { !$0.isEmpty }.joined(separator: " ")
+        guard !converted.isEmpty else { return }
+        keywordConversionCache[snapshot] = converted
+        // 转换期间中文词已变或用户已手动改英文框时，不覆盖当前输入。
+        guard keyword.trimmingCharacters(in: .whitespacesAndNewlines) == snapshot else { return }
+        if !force && manualEnglishForKeyword == snapshot { return }
+        englishKeyword = converted
+        if force { manualEnglishForKeyword = nil }
+    }
+
     @MainActor private func runSearch() async {
+        focusedField = nil
+        overviewTask?.cancel()
+        keywordConversionTask?.cancel()
         isSearching = true
         papers = []
         selectedIDs = []
         defer { isSearching = false }
         do {
-            let hasChinese = keyword.range(of: "[\\u4e00-\\u9fff]", options: .regularExpression) != nil
-            let term = hasChinese && !englishKeyword.isEmpty ? englishKeyword : keyword
+            // 中文词先转英文（词典+在线翻译），确保不用残留的旧英文词检索；
+            // 用户手动改过英文框则以手动值为准。
+            await convertKeywordToEnglish()
+            let original = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+            let english = englishKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+            // 年份校验：非法输入回退默认范围，起始大于截止时自动交换。
+            let currentYear = Calendar.current.component(.year, from: Date())
+            var start = Int(fromYear) ?? (currentYear - 8)
+            var end = Int(toYear) ?? currentYear
+            if start > end { swap(&start, &end) }
+            fromYear = String(start)
+            toYear = String(end)
             var sources: Set<LiteratureSource> = []
             if useEuropePMC { sources.insert(.europePMC) }
             if useSemanticScholar { sources.insert(.semanticScholar) }
             if useOpenAlex { sources.insert(.openAlex) }
+            if useCrossref { sources.insert(.crossref) }
             guard !sources.isEmpty else { alertMessage = "请至少选择一个数据源。"; return }
-            papers = try await service.search(keyword: term, from: fromYear, to: toYear,
+            papers = try await service.search(originalKeyword: original, englishKeyword: english,
+                                              from: fromYear, to: toYear,
                                               onlyOA: onlyOA, sources: sources, chinaOnly: chinaOnly)
-            // 列表先显示，中文标题与概述在后台逐篇翻译后回填，不阻塞检索。
+            // 列表先显示，中文标题与概述在后台低优先级并发翻译后回填，不阻塞检索，
+            // 也不与详情页对照翻译抢资源（打开详情时会被取消、关闭后恢复）。
             searchGeneration += 1
             let generation = searchGeneration
-            Task { await translateOverviews(generation: generation) }
+            overviewTask = Task { await translateOverviews(generation: generation) }
         } catch { alertMessage = error.localizedDescription }
     }
 
     /// 自动把每篇标题+摘要（清理 HTML 后截断约 500 字符）合并成一次请求译成中文概述。
-    /// 请求经全局节流串行排队（间隔约 800ms），谷歌限流时自动退避并切 MyMemory；
-    /// 失败回退英文显示，带缓存；新检索开始后旧任务自动停止。
+    /// 低优先级、最多 3 篇并发；失败回退英文显示，带缓存；
+    /// 新检索或打开详情时任务被取消，详情关闭后可重新调用恢复。
     @MainActor private func translateOverviews(generation: Int) async {
-        let translator = FreeTranslationService()
-        for paper in papers {
-            guard generation == searchGeneration, !Task.isCancelled else { return }
-            if let cached = overviewCache[paper.id] {
-                applyOverview(cached, to: paper.id)
-                continue
-            }
-            let abstract = String((paper.cleanedAbstract ?? "").prefix(500))
-            do {
-                let chineseTitle: String
-                let overview: String
-                if abstract.isEmpty {
-                    chineseTitle = try await translator.translateToChinese(paper.title)
-                    overview = "暂无摘要。"
-                } else {
-                    // 标题与摘要合并一次请求（分隔标记拆分），请求数减半，降低限流概率。
-                    let combined = try await translator.translateToChinese(
-                        paper.title + "\n@@@\n" + abstract)
-                    let parts = combined.components(separatedBy: "@@@")
-                    if parts.count >= 2 {
-                        chineseTitle = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
-                        overview = parts.dropFirst().joined(separator: " ")
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                    } else {
-                        chineseTitle = combined.trimmingCharacters(in: .whitespacesAndNewlines)
-                        overview = abstract
-                    }
+        let snapshot = papers
+        var nextIndex = 0
+        await withTaskGroup(of: (String, (title: String, overview: String)?).self) { group in
+            var inFlight = 0
+            // 先填满 3 个并发槽（缓存命中的直接回填、不占槽）。
+            while inFlight < 3 && nextIndex < snapshot.count {
+                let paper = snapshot[nextIndex]
+                nextIndex += 1
+                if let cached = overviewCache[paper.id] {
+                    applyOverview(cached, to: paper.id)
+                    continue
                 }
-                let entry = (title: chineseTitle, overview: overview)
-                overviewCache[paper.id] = entry
-                applyOverview(entry, to: paper.id)
-            } catch {
-                // 翻译失败（限流/断网）时保留英文显示，不打扰用户。
-                continue
+                inFlight += 1
+                group.addTask { (paper.id, await Self.translateOverview(for: paper)) }
             }
+            for await (id, entry) in group {
+                inFlight -= 1
+                guard generation == searchGeneration, !Task.isCancelled else {
+                    group.cancelAll()
+                    return
+                }
+                if let entry {
+                    overviewCache[id] = entry
+                    applyOverview(entry, to: id)
+                }
+                while inFlight < 3 && nextIndex < snapshot.count {
+                    let paper = snapshot[nextIndex]
+                    nextIndex += 1
+                    if let cached = overviewCache[paper.id] {
+                        applyOverview(cached, to: paper.id)
+                        continue
+                    }
+                    inFlight += 1
+                    group.addTask { (paper.id, await Self.translateOverview(for: paper)) }
+                }
+            }
+        }
+    }
+
+    /// 单篇概述翻译（低优先级）；失败返回 nil，列表保留英文显示。
+    private nonisolated static func translateOverview(
+        for paper: DentalPaper
+    ) async -> (title: String, overview: String)? {
+        let translator = FreeTranslationService()
+        let abstract = String((paper.cleanedAbstract ?? "").prefix(500))
+        do {
+            if abstract.isEmpty {
+                let chineseTitle = try await translator.translateToChinese(paper.title, priority: .low)
+                return (chineseTitle, "暂无摘要。")
+            }
+            // 标题与摘要合并一次请求（分隔标记拆分），请求数减半，降低限流概率。
+            let combined = try await translator.translateToChinese(
+                paper.title + "\n@@@\n" + abstract, priority: .low)
+            let parts = combined.components(separatedBy: "@@@")
+            if parts.count >= 2 {
+                return (parts[0].trimmingCharacters(in: .whitespacesAndNewlines),
+                        parts.dropFirst().joined(separator: " ")
+                            .trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            return (combined.trimmingCharacters(in: .whitespacesAndNewlines), abstract)
+        } catch {
+            return nil
         }
     }
 
@@ -469,13 +668,14 @@ struct PaperDetailScreen: View {
         }
     }
 
-    /// 清理 HTML、按结构化小标题切分、逐段（约 420 字符一组句子）翻译成中英对照。
-    /// 翻译走免费兜底链（谷歌限流自动重试并切 MyMemory）；失败保留英文并提示重试。
+    /// 清理 HTML、按结构化小标题切分、逐段（约 900 字符一组句子）翻译成中英对照。
+    /// 高优先级、最多 3 段并发（插队到列表概述之前）；翻译走免费兜底链
+    /// （谷歌 8 秒超时/限流快速切 MyMemory）；失败保留英文并提示重试。
     @MainActor private func generateBilingual() async {
         let sections = paper.abstractSections
         var built: [BilingualChunk] = []
         for section in sections {
-            for piece in AbstractText.sentenceChunks(of: section.english) {
+            for piece in AbstractText.sentenceChunks(of: section.english, maxLength: 900) {
                 built.append(BilingualChunk(sectionTitle: section.title, english: piece, chinese: nil))
             }
         }
@@ -485,22 +685,59 @@ struct PaperDetailScreen: View {
         guard !built.isEmpty else { return }
         isTranslating = true
         defer { isTranslating = false }
-        let translator = FreeTranslationService()
+        let englishChunks = built.map(\.english)
         var failures = 0
-        var lastError: Error?
-        for index in chunks.indices {
-            if Task.isCancelled { return }
-            do {
-                chunks[index].chinese = try await translator.translateToChinese(chunks[index].english)
-                translatedCount += 1
-            } catch {
-                failures += 1
-                lastError = error
+        var lastErrorMessage: String?
+        var nextIndex = 0
+        await withTaskGroup(of: (Int, String?, String?).self) { group in
+            var inFlight = 0
+            while inFlight < 3 && nextIndex < englishChunks.count {
+                let index = nextIndex
+                nextIndex += 1
+                inFlight += 1
+                group.addTask {
+                    do {
+                        let translated = try await FreeTranslationService()
+                            .translateToChinese(englishChunks[index], priority: .high)
+                        return (index, translated, nil)
+                    } catch {
+                        return (index, nil, error.localizedDescription)
+                    }
+                }
+            }
+            for await (index, translated, errorMessage) in group {
+                inFlight -= 1
+                if Task.isCancelled {
+                    group.cancelAll()
+                    return
+                }
+                if let translated {
+                    chunks[index].chinese = translated
+                    translatedCount += 1
+                } else {
+                    failures += 1
+                    lastErrorMessage = errorMessage
+                }
+                while inFlight < 3 && nextIndex < englishChunks.count {
+                    let next = nextIndex
+                    nextIndex += 1
+                    inFlight += 1
+                    group.addTask {
+                        do {
+                            let translated = try await FreeTranslationService()
+                                .translateToChinese(englishChunks[next], priority: .high)
+                            return (next, translated, nil)
+                        } catch {
+                            return (next, nil, error.localizedDescription)
+                        }
+                    }
+                }
             }
         }
+        if Task.isCancelled { return }
         if failures > 0 {
             translationError = failures == chunks.count
-                ? (lastError?.localizedDescription ?? "翻译失败，请稍后重试。")
+                ? (lastErrorMessage ?? "翻译失败，请稍后重试。")
                 : "有 \(failures) 段翻译失败，已显示英文原文，可点重试补齐。"
         }
     }
@@ -688,11 +925,11 @@ struct SettingsScreen: View {
                     Label("原版排版回填、表格和图片区域识别属于后续增强模块", systemImage: "doc.richtext")
                 }
                 Section("数据与隐私") {
-                    Text("检索使用 Europe PMC、Semantic Scholar、OpenAlex 公共 API。翻译时所选文本会发送至谷歌翻译或你配置的 AI 服务商。请勿上传含有患者身份信息的资料。")
+                    Text("检索使用 Europe PMC、Semantic Scholar、OpenAlex、Crossref 公共 API。翻译时所选文本会发送至谷歌翻译或你配置的 AI 服务商。请勿上传含有患者身份信息的资料。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("关于") {
-                    HStack { Text("版本"); Spacer(); Text("1.2.0 · iPhone").foregroundStyle(.secondary) }
+                    HStack { Text("版本"); Spacer(); Text("1.4.0 · iPhone").foregroundStyle(.secondary) }
                     HStack { Text("最低系统"); Spacer(); Text("iOS 17.0").foregroundStyle(.secondary) }
                 }
             }
@@ -797,6 +1034,9 @@ enum DentalTermMapper {
     ]
     static func map(_ chinese: String) -> String {
         let key = chinese.trimmingCharacters(in: .whitespacesAndNewlines)
-        return mapTable[key] ?? DentalDictionary.english(forChinese: key) ?? chinese
+        if let mapped = mapTable[key] { return mapped }
+        // 内置词典最长匹配替换（未命中部分保留中文，在线翻译由检索页补齐）。
+        let converted = DentalDictionary.englishSearchTerm(forChinese: key)
+        return converted.isEmpty ? chinese : converted
     }
 }
