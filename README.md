@@ -4,11 +4,13 @@
 
 ## 当前工程已实现
 - SwiftUI 四个主入口：文献检索、文献库、术语库、翻译设置
-- Europe PMC 实时检索（关键词、年份区间、OA 筛选）
+- Europe PMC、Semantic Scholar、OpenAlex、Crossref 实时检索（关键词、年份区间、OA 筛选）
+- 中文与英文关键词分路检索并合并去重；中国机构模式支持 OpenAlex 机构国别过滤，并扩大 Crossref 中文机构/期刊检索词
+- 年份范围选择面板：滚轮自定义起止年份及近 1/3/5/10/20 年快捷范围，避免主检索页常驻数字键盘
 - 文献元数据与摘要展示、书签收藏
 - 有可识别 PDF 链接时下载到 App Documents
 - PDFKit 原文阅读
-- 多 AI 服务商配置：DeepSeek、通义千问、Kimi、智谱 GLM、Gemini、OpenAI、Ollama（OpenAI-compatible 接口）
+- 多 AI 服务商配置：DeepSeek、通义千问、Kimi、智谱 GLM、Gemini、OpenAI、Ollama（OpenAI-compatible 接口）；文献详情摘要翻译使用当前选定服务商
 - API Key 使用 iOS Keychain 保存
 - 摘要翻译、PDF 文本提取后分块翻译并导出 UTF-8 中文文字稿
 - 本地自定义口腔医学术语库
@@ -22,7 +24,8 @@
 
 ## 重要限制（请先阅读）
 - 工程提供可运行的原生 App 基础实现，但尚未经过本机 Xcode 编译验证；请在 Xcode 中构建，如有编译错误可将错误截图发回继续修复。
-- 检索通过 Europe PMC 公共 API；检索词目前使用内置口腔术语映射或英文关键词，不包含大模型自动扩展检索式。
+- 当前检索通过 Europe PMC、Semantic Scholar、OpenAlex、Crossref 公共 API；中文/英文关键词分别查询并合并，但中国中文期刊的覆盖仍取决于各数据源实际收录。
+- SinoMed 提供机构集成 API，但需向其申请相应接口授权；CNKI、万方等资源可能受机构/IP/账号订阅限制。本工程不绕过登录或批量抓取受版权保护内容，尚未接入需授权的机构接口。
 - Europe PMC 的全文链接不保证每条记录都有 PDF。下载只对返回可用 PDF 链接的 OA 文献生效，部分出版社链接可能限制自动下载。
 - 当前全文翻译是 PDFKit 文本提取 + 分块 AI 翻译，导出 `.zh.txt` 文字译稿。它**不会**把译文重新排版回原 PDF，也不能保证保留原文图片、表格、公式或双栏版式。
 - 扫描版 PDF 需要 OCR；当前未集成 OCR。
@@ -42,3 +45,9 @@
 - `Services.swift` — 检索、下载、AI 翻译服务
 - `Stores.swift` — 本地收藏、Keychain、术语库
 - `Screens.swift` — 所有 iPhone 页面与 PDFKit 阅读器
+
+## 1.5.0 修订记录
+- 中国检索：中文原词和英文术语分别送入 Europe PMC、OpenAlex；Crossref 增加中国口腔机构/期刊相关检索词并去重。
+- 年份筛选：改为独立年份滚轮面板，支持任意年份和近 1/3/5/10/20 年快捷范围，主检索页面不再直接弹出数字键盘。
+- 翻译：文献详情中英对照翻译改为使用设置中选择的 AI 服务商；设置页补充中国大陆服务商选择说明。
+- 验证：已通过 Swift 前端语法解析；当前执行环境没有 Xcode/iOS SDK，尚不能完成 iOS 工程编译或真机网络验证。

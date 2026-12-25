@@ -14,6 +14,7 @@ struct SearchScreen: View {
     @State private var useOpenAlex = true
     @State private var useCrossref = true
     @State private var chinaOnly = false
+    @State private var showYearRangePicker = false
     /// 用户手动编辑英文检索词时对应的中文词：手动值为准；
     /// 中文词再变化后手动值失效，重新自动转换，避免拿旧英文词检索。
     @State private var manualEnglishForKeyword: String?
@@ -132,9 +133,24 @@ struct SearchScreen: View {
                 .font(.caption.weight(.semibold))
             }
             .padding(11).background(AppPalette.pale).clipShape(RoundedRectangle(cornerRadius: 10))
-            HStack(spacing: 10) {
-                yearInput("起始年份", value: $fromYear, field: .fromYear)
-                yearInput("截止年份", value: $toYear, field: .toYear)
+            Button { focusedField = nil; showYearRangePicker = true } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("发表年份").font(.caption).foregroundStyle(.secondary)
+                        Text("\(fromYear) — \(toYear)").font(.body.weight(.semibold)).foregroundStyle(.primary)
+                    }
+                    Spacer()
+                    Label("选择年份范围", systemImage: "calendar.badge.clock")
+                        .font(.caption.weight(.semibold)).foregroundStyle(AppPalette.teal)
+                }
+                .padding(12).background(Color(uiColor: .secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 11))
+            }
+            .buttonStyle(.plain)
+            .sheet(isPresented: $showYearRangePicker) {
+                YearRangePickerView(fromYear: $fromYear, toYear: $toYear)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
             }
             Toggle("仅显示开放获取文献", isOn: $onlyOA).font(.subheadline)
             VStack(alignment: .leading, spacing: 6) {
@@ -444,6 +460,70 @@ struct SearchScreen: View {
     }
 }
 
+struct YearRangePickerView: View {
+    @Binding var fromYear: String
+    @Binding var toYear: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var start = Calendar.current.component(.year, from: Date()) - 8
+    @State private var end = Calendar.current.component(.year, from: Date())
+    private var currentYear: Int { Calendar.current.component(.year, from: Date()) }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                HStack(spacing: 12) {
+                    yearColumn(title: "起始年份", value: $start)
+                    yearColumn(title: "截止年份", value: $end)
+                }
+                .frame(maxHeight: 190)
+                HStack(spacing: 8) {
+                    ForEach([1, 3, 5, 10, 20], id: \.self) { span in
+                        Button("近\(span)年") {
+                            end = currentYear
+                            start = max(1900, currentYear - span)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10).padding(.vertical, 8)
+                        .background(AppPalette.pale).clipShape(Capsule())
+                    }
+                }
+                Text("可通过滚轮选择任意年份；选择完成后返回检索页面。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            .padding()
+            .navigationTitle("自定义发表年份")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("应用") {
+                        fromYear = String(min(start, end))
+                        toYear = String(max(start, end))
+                        dismiss()
+                    }
+                }
+            }
+            .onAppear {
+                start = Int(fromYear) ?? max(1900, currentYear - 8)
+                end = Int(toYear) ?? currentYear
+            }
+        }
+    }
+
+    private func yearColumn(title: String, value: Binding<Int>) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Picker(title, selection: value) {
+                ForEach(1900...currentYear, id: \.self) { year in Text(String(year)).tag(year) }
+            }
+            .pickerStyle(.wheel)
+            .clipped()
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
 struct PaperResultCard: View {
     let paper: DentalPaper
     let isSaved: Bool
@@ -697,8 +777,8 @@ struct PaperDetailScreen: View {
                 inFlight += 1
                 group.addTask {
                     do {
-                        let translated = try await FreeTranslationService()
-                            .translateToChinese(englishChunks[index], priority: .high)
+                        let translated = try await TranslationService().translate(
+                            englishChunks[index], settings: settings)
                         return (index, translated, nil)
                     } catch {
                         return (index, nil, error.localizedDescription)
@@ -724,8 +804,8 @@ struct PaperDetailScreen: View {
                     inFlight += 1
                     group.addTask {
                         do {
-                            let translated = try await FreeTranslationService()
-                                .translateToChinese(englishChunks[next], priority: .high)
+                            let translated = try await TranslationService().translate(
+                                englishChunks[next], settings: settings)
                             return (next, translated, nil)
                         } catch {
                             return (next, nil, error.localizedDescription)
@@ -898,9 +978,9 @@ struct SettingsScreen: View {
                         ForEach(AIProvider.allCases) { provider in Text(provider.rawValue).tag(provider) }
                     }
                     if settings.provider == .googleTranslate {
-                        Label("谷歌翻译免 API Key，开箱即用；限流时自动重试并切换 MyMemory 兜底。", systemImage: "checkmark.circle.fill")
+                        Label("谷歌翻译免 API Key，开箱即用；限流时自动切换 MyMemory。", systemImage: "checkmark.circle.fill")
                             .font(.caption).foregroundStyle(.green)
-                        Text("谷歌通道为免费非官方端点，可能偶发限流；需要更稳定的专业译文时可切换到下方 AI 服务商并填写 Key。")
+                        Text("免费通道可能受网络环境和限流影响。中国大陆网络建议配置 DeepSeek、通义千问、Kimi 或智谱 GLM 的 API Key；文献详情和 PDF 翻译会使用当前选定服务商。")
                             .font(.caption2).foregroundStyle(.secondary)
                     } else {
                         TextField("模型名称", text: $settings.model).textInputAutocapitalization(.never)
@@ -916,6 +996,8 @@ struct SettingsScreen: View {
                             Text("API Key 保存在本机 iOS Keychain，不会写入工程源码。").font(.caption2).foregroundStyle(.secondary)
                         }
                     }
+                    Text("提示：DeepSeek、通义千问、Kimi、智谱 GLM 均可配置为 OpenAI 兼容接口。API 调用可能产生费用，具体以服务商账户价格和额度为准。")
+                        .font(.caption2).foregroundStyle(.secondary)
                     Button(isTesting ? "测试中…" : "测试翻译连接") { Task { await testConnection() } }
                         .disabled(isTesting)
                 }

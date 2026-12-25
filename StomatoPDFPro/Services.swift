@@ -474,21 +474,34 @@ final class LiteratureService: @unchecked Sendable { // 无状态，并行检索
             for source in sources {
                 switch source {
                 case .europePMC:
-                    group.addTask {
-                        (try? await self.searchEuropePMC(keyword: terms, from: from, to: to, onlyOA: onlyOA, chinaOnly: chinaOnly)) ?? []
+                    // 中文原词和英文术语分别检索，避免中文机构/期刊线索在术语转换后丢失。
+                    for term in Self.uniqueTerms([original, english]) where !term.isEmpty {
+                        group.addTask {
+                            (try? await self.searchEuropePMC(keyword: term, from: from, to: to, onlyOA: onlyOA, chinaOnly: chinaOnly)) ?? []
+                        }
                     }
                 case .semanticScholar:
                     group.addTask {
                         (try? await self.searchSemanticScholar(keyword: terms, from: from, to: to, onlyOA: onlyOA, chinaOnly: chinaOnly)) ?? []
                     }
                 case .openAlex:
-                    group.addTask {
-                        (try? await self.searchOpenAlex(keyword: terms, from: from, to: to, onlyOA: onlyOA, chinaOnly: chinaOnly)) ?? []
+                    // OpenAlex 支持机构国别过滤；中文与英文关键词分开查询并合并，提升中国高校/医院命中率。
+                    for term in Self.uniqueTerms([original, english]) where !term.isEmpty {
+                        group.addTask {
+                            (try? await self.searchOpenAlex(keyword: term, from: from, to: to, onlyOA: onlyOA, chinaOnly: chinaOnly)) ?? []
+                        }
                     }
                 case .crossref:
                     // 原始中文词与英文词各查一次（相同则只查一次），覆盖中文期刊元数据。
                     var crossrefTerms = [original]
                     if !english.isEmpty && english != original { crossrefTerms.append(english) }
+                    if chinaOnly {
+                        let aliases = ["四川大学华西口腔医学院", "四川大学华西口腔医院", "华西口腔医院", "中华口腔医学杂志"]
+                        if original.localizedCaseInsensitiveContains("华西") || original.localizedCaseInsensitiveContains("中国") || original.localizedCaseInsensitiveContains("中华") {
+                            crossrefTerms.append(contentsOf: aliases)
+                        }
+                    }
+                    crossrefTerms = Self.uniqueTerms(crossrefTerms)
                     for term in crossrefTerms where !term.isEmpty {
                         group.addTask {
                             (try? await self.searchCrossref(keyword: term, from: from, to: to)) ?? []
@@ -504,6 +517,12 @@ final class LiteratureService: @unchecked Sendable { // 无状态，并行检索
         let merged = Self.merge(batches.flatMap { $0 })
         guard !merged.isEmpty else { throw ServiceError.noResults }
         return merged
+    }
+
+    private static func uniqueTerms(_ values: [String]) -> [String] {
+        var seen = Set<String>()
+        return values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
     }
 
     /// 按 DOI（小写、去前缀）去重，无 DOI 按标题小写去重；
